@@ -1,0 +1,17 @@
+[package]
+name = "chitin_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+network_transport = { path = "../../../network_transport" }
+yamux = "0.13"
+log = "0.4"
+esp-idf-sys = { version = "0.35", features = ["binstart"] }
+futures = { version = "0.3", default-features = false, features = ["executor"] }
+
+[build-dependencies]
+cbindgen = "0.26"
