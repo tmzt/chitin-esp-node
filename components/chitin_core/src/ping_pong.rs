@@ -69,9 +69,35 @@ impl PingPongHandler {
         sum / count as u32
     }
 
+    /// Reset the task watchdog timer to prevent system reset.
+    fn feed_watchdog() {
+        unsafe {
+            esp_idf_sys::esp_task_wdt_reset();
+        }
+    }
+
     /// Run the ping/pong loop. Blocks until an error occurs.
     pub fn run(&mut self, stream: &mut YamuxStream, ui: &UiHandle) -> Result<(), PingError> {
+        // Subscribe the current task to the task watchdog
+        unsafe {
+            esp_idf_sys::esp_task_wdt_add(std::ptr::null_mut());
+        }
+
+        let result = self.run_inner(stream, ui);
+
+        // Unsubscribe from watchdog before returning
+        unsafe {
+            esp_idf_sys::esp_task_wdt_delete(std::ptr::null_mut());
+        }
+
+        result
+    }
+
+    fn run_inner(&mut self, stream: &mut YamuxStream, ui: &UiHandle) -> Result<(), PingError> {
         loop {
+            // Feed the watchdog at the start of each ping cycle
+            Self::feed_watchdog();
+
             self.sequence += 1;
             let seq = self.sequence;
             let send_ts = Self::now_ms();

@@ -45,11 +45,14 @@ pub fn run(ip: &str, port: u16, ping_interval_ms: u32, ui: &UiHandle) -> ! {
         }
 
         // Reconnect with exponential backoff
-        ui.set_connection_status(&format!("Reconnecting in {}s", backoff_ms / 1000));
+        let wait_secs = backoff_ms / 1000;
+        ui.set_connection_status(&format!("Reconnecting in {}s", wait_secs));
         ui.log(&format!("Waiting {}ms before reconnect", backoff_ms));
 
-        // Sleep using FreeRTOS vTaskDelay via esp-idf-sys
+        // Sleep using FreeRTOS vTaskDelay via esp-idf-sys.
+        // Feed the watchdog before sleeping to avoid reset during long backoff.
         unsafe {
+            esp_idf_sys::esp_task_wdt_reset();
             let ticks = backoff_ms / (1000 / esp_idf_sys::configTICK_RATE_HZ as u32);
             esp_idf_sys::vTaskDelay(ticks);
         }

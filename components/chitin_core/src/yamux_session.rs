@@ -57,3 +57,17 @@ impl YamuxSession {
         Ok(YamuxStream::new(stream))
     }
 }
+
+impl Drop for YamuxSession {
+    fn drop(&mut self) {
+        // Best-effort graceful shutdown: send GoAway frame
+        use futures::executor::block_on;
+
+        let mut ctrl = self.connection.control();
+        let _ = block_on(async {
+            ctrl.close().await
+        });
+        // Errors during shutdown are expected and ignored —
+        // the socket may already be dead.
+    }
+}
