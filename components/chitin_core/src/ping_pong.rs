@@ -128,7 +128,7 @@ impl PingPongHandler {
                     let rtt = recv_ts.wrapping_sub(send_ts);
                     let avg = self.record_rtt(rtt);
 
-                    ui.update_rtt(rtt);
+                    ui.update_rtt(rtt, avg, seq);
                     ui.log(&format!("Pong #{} recv RTT={}ms (avg={}ms)", seq, rtt, avg));
                 }
                 Err(StreamError::IoError(ref e))

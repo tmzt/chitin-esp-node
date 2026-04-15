@@ -12,7 +12,7 @@ extern "C" {
 typedef struct {
     void (*set_wifi_status)(const char *status);
     void (*set_connection_status)(const char *status);
-    void (*update_rtt)(uint32_t rtt_ms);
+    void (*update_rtt)(uint32_t rtt_ms, uint32_t avg_ms, uint32_t seq);
     void (*log)(const char *line);
 } UiCallbacks;
 

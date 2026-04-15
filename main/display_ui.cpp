@@ -18,10 +18,8 @@ static lv_obj_t *lbl_rtt_seq = nullptr;
 static lv_obj_t *bar_rtt = nullptr;
 static lv_obj_t *ta_log = nullptr;
 
-// RTT tracking for display average
-static uint32_t rtt_sum = 0;
-static uint32_t rtt_count = 0;
-static uint32_t rtt_seq = 0;
+// RTT tracking state removed — Rust now passes the authoritative
+// rolling average and sequence number via the callback parameters.
 
 // Uptime counter
 static uint32_t uptime_seconds = 0;
@@ -163,23 +161,18 @@ void ui_set_connection_status(const char *status)
     bsp_display_unlock();
 }
 
-void ui_update_rtt(uint32_t rtt_ms)
+void ui_update_rtt(uint32_t rtt_ms, uint32_t avg_ms, uint32_t seq)
 {
     bsp_display_lock(0);
-
-    rtt_seq++;
-    rtt_sum += rtt_ms;
-    rtt_count++;
-    uint32_t avg = rtt_count > 0 ? rtt_sum / rtt_count : 0;
 
     char buf[24];
     snprintf(buf, sizeof(buf), "RTT: %u ms", (unsigned)rtt_ms);
     lv_label_set_text(lbl_rtt_value, buf);
 
-    snprintf(buf, sizeof(buf), "Avg: %u ms", (unsigned)avg);
+    snprintf(buf, sizeof(buf), "Avg: %u ms", (unsigned)avg_ms);
     lv_label_set_text(lbl_rtt_avg, buf);
 
-    snprintf(buf, sizeof(buf), "Seq: %05u", (unsigned)rtt_seq);
+    snprintf(buf, sizeof(buf), "Seq: %05u", (unsigned)seq);
     lv_label_set_text(lbl_rtt_seq, buf);
 
     // Clamp RTT to 0-100 for bar display

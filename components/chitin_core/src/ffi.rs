@@ -9,7 +9,7 @@ use crate::node;
 pub struct UiCallbacks {
     pub set_wifi_status: extern "C" fn(*const c_char),
     pub set_connection_status: extern "C" fn(*const c_char),
-    pub update_rtt: extern "C" fn(u32),
+    pub update_rtt: extern "C" fn(u32, u32, u32),
     pub log: extern "C" fn(*const c_char),
 }
 
@@ -62,8 +62,8 @@ impl UiHandle {
         (self.cb().set_connection_status)(cstr.as_ptr());
     }
 
-    pub fn update_rtt(&self, rtt_ms: u32) {
-        (self.cb().update_rtt)(rtt_ms);
+    pub fn update_rtt(&self, rtt_ms: u32, avg_ms: u32, seq: u32) {
+        (self.cb().update_rtt)(rtt_ms, avg_ms, seq);
     }
 
     pub fn log(&self, line: &str) {

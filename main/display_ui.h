@@ -26,9 +26,10 @@ void ui_set_connection_status(const char *status);
 
 /**
  * Update the RTT display with a new measurement.
+ * Rust passes the authoritative rolling average and sequence number.
  * Thread-safe: acquires the LVGL mutex internally.
  */
-void ui_update_rtt(uint32_t rtt_ms);
+void ui_update_rtt(uint32_t rtt_ms, uint32_t avg_ms, uint32_t seq);
 
 /**
  * Append a log line to the scrolling log panel.
