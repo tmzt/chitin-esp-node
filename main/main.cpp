@@ -23,7 +23,7 @@ extern "C" void app_main(void)
 
     // Initialize BSP display and LVGL UI
     ui_init();
-    ui_set_wifi_status("Disconnecting");
+    ui_set_wifi_status("Disconnected");
 
     // Initialize WiFi and wait for IP
     wifi_station_init();

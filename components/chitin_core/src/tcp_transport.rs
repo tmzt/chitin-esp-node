@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::Ipv4Addr;
 
 /// Errors from TCP operations.
 #[derive(Debug)]
@@ -46,7 +46,6 @@ impl TcpConnection {
     /// Connect to the given IP:port via a TCP socket.
     pub fn connect(ip: &str, port: u16) -> Result<Self, TcpError> {
         let addr: Ipv4Addr = ip.parse().map_err(|_| TcpError::InvalidAddress)?;
-        let sockaddr = SocketAddrV4::new(addr, port);
 
         unsafe {
             // Create socket
