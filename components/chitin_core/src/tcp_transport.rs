@@ -43,9 +43,15 @@ pub struct TcpConnection {
 }
 
 impl TcpConnection {
-    /// Connect to the given IP:port via a TCP socket.
-    pub fn connect(ip: &str, port: u16) -> Result<Self, TcpError> {
-        let addr: Ipv4Addr = ip.parse().map_err(|_| TcpError::InvalidAddress)?;
+    /// Connect to the given host:port via a TCP socket.
+    /// Accepts both IP addresses and hostnames (resolved via lwIP DNS).
+    pub fn connect(host: &str, port: u16) -> Result<Self, TcpError> {
+        let addr: Ipv4Addr = if let Ok(ip) = host.parse() {
+            ip
+        } else {
+            // DNS resolve via lwIP
+            Self::resolve(host)?
+        };
 
         unsafe {
             // Create socket
@@ -88,6 +94,44 @@ impl TcpConnection {
             conn.set_send_timeout(10_000);
 
             Ok(conn)
+        }
+    }
+
+    /// Resolve a hostname to IPv4 via lwIP DNS.
+    fn resolve(host: &str) -> Result<Ipv4Addr, TcpError> {
+        let c_host = std::ffi::CString::new(host).map_err(|_| TcpError::InvalidAddress)?;
+        unsafe {
+            let he = esp_idf_sys::lwip_getaddrinfo as *const (); // check it exists
+            let _ = he;
+            // Use getaddrinfo for DNS resolution
+            let mut result: *mut esp_idf_sys::addrinfo = std::ptr::null_mut();
+            let hints = esp_idf_sys::addrinfo {
+                ai_flags: 0,
+                ai_family: esp_idf_sys::AF_INET as i32,
+                ai_socktype: esp_idf_sys::SOCK_STREAM as i32,
+                ai_protocol: 0,
+                ai_addrlen: 0,
+                ai_addr: std::ptr::null_mut(),
+                ai_canonname: std::ptr::null_mut(),
+                ai_next: std::ptr::null_mut(),
+            };
+            let ret = esp_idf_sys::lwip_getaddrinfo(
+                c_host.as_ptr(),
+                std::ptr::null(),
+                &hints,
+                &mut result,
+            );
+            if ret != 0 || result.is_null() {
+                if !result.is_null() {
+                    esp_idf_sys::lwip_freeaddrinfo(result);
+                }
+                return Err(TcpError::InvalidAddress);
+            }
+            let sa = &*((*result).ai_addr as *const esp_idf_sys::sockaddr_in);
+            let ip_be = sa.sin_addr.s_addr;
+            esp_idf_sys::lwip_freeaddrinfo(result);
+            let bytes = ip_be.to_ne_bytes();
+            Ok(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]))
         }
     }
 

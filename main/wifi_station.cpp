@@ -79,6 +79,17 @@ void wifi_station_init(void)
 
     if (bits & WIFI_CONNECTED_BIT) {
         ESP_LOGI(TAG, "WiFi connected to AP: %s", WIFI_SSID);
+
+        // Set DNS server
+        esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        if (netif) {
+            esp_netif_dns_info_t dns;
+            memset(&dns, 0, sizeof(dns));
+            esp_netif_str_to_ip4(DNS_SERVER, &dns.ip.u_addr.ip4);
+            dns.ip.type = ESP_IPADDR_TYPE_V4;
+            esp_netif_set_dns_info(netif, ESP_NETIF_DNS_MAIN, &dns);
+            ESP_LOGI(TAG, "DNS set to %s", DNS_SERVER);
+        }
     } else if (bits & WIFI_FAIL_BIT) {
         ESP_LOGE(TAG, "Failed to connect to AP: %s", WIFI_SSID);
     }

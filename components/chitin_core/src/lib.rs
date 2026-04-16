@@ -8,8 +8,8 @@ pub mod yamux_stream;
 use esp_idf_sys as _; // binstart: generates app_main → calls main()
 
 // Concentrator connection defaults (override via sdkconfig)
-const CONCENTRATOR_IP: &str = "192.168.1.100";
-const CONCENTRATOR_PORT: u16 = 5555;
+const CONCENTRATOR_IP: &str = "backend.chitin.sh";
+const CONCENTRATOR_PORT: u16 = 51820;
 const PING_INTERVAL_MS: u32 = 10_000;
 
 #[no_mangle]
