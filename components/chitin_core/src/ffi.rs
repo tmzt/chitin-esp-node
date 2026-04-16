@@ -7,6 +7,9 @@ extern "C" {
     pub fn ui_set_connection_status(status: *const c_char);
     pub fn ui_update_rtt(rtt_ms: u32, avg_ms: u32, seq: u32);
     pub fn ui_log(line: *const c_char);
+    pub fn ui_set_result(text: *const c_char);
+    pub fn ui_set_rms(rms: f32);
+    pub fn ui_set_listening(active: i32);
     pub fn wifi_station_init();
 }
 
@@ -37,5 +40,18 @@ impl UiHandle {
     pub fn log(&self, line: &str) {
         let cstr = std::ffi::CString::new(line).unwrap_or_default();
         unsafe { ui_log(cstr.as_ptr()); }
+    }
+
+    pub fn set_result(&self, text: &str) {
+        let cstr = std::ffi::CString::new(text).unwrap_or_default();
+        unsafe { ui_set_result(cstr.as_ptr()); }
+    }
+
+    pub fn set_rms(&self, rms: f32) {
+        unsafe { ui_set_rms(rms); }
+    }
+
+    pub fn set_listening(&self, active: bool) {
+        unsafe { ui_set_listening(if active { 1 } else { 0 }); }
     }
 }

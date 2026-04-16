@@ -97,7 +97,6 @@ impl PingPongHandler {
                 .unwrap_or_else(|_| r#"{"type":"Ping"}"#.to_string());
             let ping = Frame::jsonl(from, to, &ping_json);
             stream.send_frame(&ping)?;
-            ui.log(&format!("Ping #{seq} sent"));
 
             match stream.recv_frame() {
                 Ok(frame) => {
@@ -105,9 +104,8 @@ impl PingPongHandler {
                     match serde_json::from_str::<NodeMsg>(payload_str) {
                         Ok(NodeMsg::Pong) => {
                             let rtt = Self::now_ms().wrapping_sub(send_ts);
-                            let avg = self.record_rtt(rtt);
-                            ui.update_rtt(rtt, avg, seq);
-                            ui.log(&format!("Pong #{seq} RTT={rtt}ms (avg={avg}ms)"));
+                            let _avg = self.record_rtt(rtt);
+                            // Silent — no UI spam for routine pings
                         }
                         Ok(NodeMsg::NodeAssigned { node_id }) => {
                             self.set_node_id(node_id);
