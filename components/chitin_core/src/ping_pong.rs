@@ -1,6 +1,6 @@
 use std::fmt;
 
-use network_transport::{Frame, NodeMsg, endpoint, SVC_NODE, NODE_RESOLVE};
+use network_transport::{Frame, NodeMsg, endpoint, SVC_NODE, NODE_CONC};
 
 use crate::ffi::UiHandle;
 use crate::yamux_stream::{StreamError, YamuxStream};
@@ -83,7 +83,7 @@ impl PingPongHandler {
     }
 
     fn run_inner(&mut self, stream: &mut YamuxStream, ui: &UiHandle) -> Result<(), PingError> {
-        let to = endpoint(NODE_RESOLVE, SVC_NODE);
+        let to = endpoint(NODE_CONC, SVC_NODE);
 
         loop {
             Self::feed_watchdog();

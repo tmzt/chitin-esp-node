@@ -1,8 +1,11 @@
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::Ipv4Addr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
-/// Errors from TCP operations.
+use futures::io::{AsyncRead, AsyncWrite};
+
 #[derive(Debug)]
 pub enum TcpError {
     SocketCreate(i32),
@@ -16,12 +19,12 @@ pub enum TcpError {
 impl fmt::Display for TcpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TcpError::SocketCreate(e) => write!(f, "socket create failed: errno {}", e),
-            TcpError::Connect(e) => write!(f, "connect failed: errno {}", e),
-            TcpError::Send(e) => write!(f, "send failed: errno {}", e),
-            TcpError::Recv(e) => write!(f, "recv failed: errno {}", e),
-            TcpError::Timeout => write!(f, "operation timed out"),
-            TcpError::InvalidAddress => write!(f, "invalid IP address"),
+            TcpError::SocketCreate(e) => write!(f, "socket: errno {e}"),
+            TcpError::Connect(e) => write!(f, "connect: errno {e}"),
+            TcpError::Send(e) => write!(f, "send: errno {e}"),
+            TcpError::Recv(e) => write!(f, "recv: errno {e}"),
+            TcpError::Timeout => write!(f, "timeout"),
+            TcpError::InvalidAddress => write!(f, "bad address"),
         }
     }
 }
@@ -37,73 +40,64 @@ impl From<TcpError> for io::Error {
     }
 }
 
-/// A TCP connection wrapping a lwIP BSD socket.
+/// Non-blocking TCP connection over lwIP.
+/// Implements `AsyncRead` + `AsyncWrite` for yamux.
 pub struct TcpConnection {
     fd: i32,
 }
 
+// lwIP socket fd is thread-safe
+unsafe impl Send for TcpConnection {}
+impl Unpin for TcpConnection {}
+
 impl TcpConnection {
-    /// Connect to the given host:port via a TCP socket.
-    /// Accepts both IP addresses and hostnames (resolved via lwIP DNS).
+    /// Connect (blocking) then switch to non-blocking mode.
     pub fn connect(host: &str, port: u16) -> Result<Self, TcpError> {
         let addr: Ipv4Addr = if let Ok(ip) = host.parse() {
             ip
         } else {
-            // DNS resolve via lwIP
             Self::resolve(host)?
         };
 
         unsafe {
-            // Create socket
             let fd = esp_idf_sys::lwip_socket(
                 esp_idf_sys::AF_INET as i32,
                 esp_idf_sys::SOCK_STREAM as i32,
                 0,
             );
-            if fd < 0 {
-                return Err(TcpError::SocketCreate(Self::errno()));
-            }
+            if fd < 0 { return Err(TcpError::SocketCreate(Self::errno())); }
 
-            // Build sockaddr_in
             let sin = esp_idf_sys::sockaddr_in {
                 sin_len: std::mem::size_of::<esp_idf_sys::sockaddr_in>() as u8,
                 sin_family: esp_idf_sys::AF_INET as u8,
                 sin_port: port.to_be(),
-                sin_addr: esp_idf_sys::in_addr {
-                    s_addr: u32::from(addr).to_be(),
-                },
+                sin_addr: esp_idf_sys::in_addr { s_addr: u32::from(addr).to_be() },
                 sin_zero: [0; 8],
             };
 
-            // Connect
+            // Blocking connect
             let ret = esp_idf_sys::lwip_connect(
                 fd,
-                &sin as *const esp_idf_sys::sockaddr_in as *const esp_idf_sys::sockaddr,
+                &sin as *const _ as *const esp_idf_sys::sockaddr,
                 std::mem::size_of::<esp_idf_sys::sockaddr_in>() as u32,
             );
             if ret != 0 {
-                let err = Self::errno();
+                let e = Self::errno();
                 esp_idf_sys::lwip_close(fd);
-                return Err(TcpError::Connect(err));
+                return Err(TcpError::Connect(e));
             }
 
             let conn = TcpConnection { fd };
             conn.set_keepalive();
             conn.set_nodelay();
-            conn.set_recv_timeout(10_000);
-            conn.set_send_timeout(10_000);
-
+            conn.set_nonblocking();
             Ok(conn)
         }
     }
 
-    /// Resolve a hostname to IPv4 via lwIP DNS.
     fn resolve(host: &str) -> Result<Ipv4Addr, TcpError> {
         let c_host = std::ffi::CString::new(host).map_err(|_| TcpError::InvalidAddress)?;
         unsafe {
-            let he = esp_idf_sys::lwip_getaddrinfo as *const (); // check it exists
-            let _ = he;
-            // Use getaddrinfo for DNS resolution
             let mut result: *mut esp_idf_sys::addrinfo = std::ptr::null_mut();
             let hints = esp_idf_sys::addrinfo {
                 ai_flags: 0,
@@ -116,134 +110,114 @@ impl TcpConnection {
                 ai_next: std::ptr::null_mut(),
             };
             let ret = esp_idf_sys::lwip_getaddrinfo(
-                c_host.as_ptr(),
-                std::ptr::null(),
-                &hints,
-                &mut result,
+                c_host.as_ptr(), std::ptr::null(), &hints, &mut result,
             );
             if ret != 0 || result.is_null() {
-                if !result.is_null() {
-                    esp_idf_sys::lwip_freeaddrinfo(result);
-                }
+                if !result.is_null() { esp_idf_sys::lwip_freeaddrinfo(result); }
                 return Err(TcpError::InvalidAddress);
             }
             let sa = &*((*result).ai_addr as *const esp_idf_sys::sockaddr_in);
             let ip_be = sa.sin_addr.s_addr;
             esp_idf_sys::lwip_freeaddrinfo(result);
-            let bytes = ip_be.to_ne_bytes();
-            Ok(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]))
+            let b = ip_be.to_ne_bytes();
+            Ok(Ipv4Addr::new(b[0], b[1], b[2], b[3]))
         }
     }
 
     fn set_keepalive(&self) {
         unsafe {
-            let enable: i32 = 1;
-            esp_idf_sys::lwip_setsockopt(
-                self.fd,
-                esp_idf_sys::SOL_SOCKET as i32,
-                esp_idf_sys::SO_KEEPALIVE as i32,
-                &enable as *const i32 as *const _,
-                std::mem::size_of::<i32>() as u32,
-            );
+            let v: i32 = 1;
+            esp_idf_sys::lwip_setsockopt(self.fd,
+                esp_idf_sys::SOL_SOCKET as i32, esp_idf_sys::SO_KEEPALIVE as i32,
+                &v as *const _ as *const _, 4);
         }
     }
 
     fn set_nodelay(&self) {
         unsafe {
-            let enable: i32 = 1;
-            esp_idf_sys::lwip_setsockopt(
-                self.fd,
-                esp_idf_sys::IPPROTO_TCP as i32,
-                esp_idf_sys::TCP_NODELAY as i32,
-                &enable as *const i32 as *const _,
-                std::mem::size_of::<i32>() as u32,
-            );
+            let v: i32 = 1;
+            esp_idf_sys::lwip_setsockopt(self.fd,
+                esp_idf_sys::IPPROTO_TCP as i32, esp_idf_sys::TCP_NODELAY as i32,
+                &v as *const _ as *const _, 4);
         }
     }
 
-    pub fn set_recv_timeout(&self, timeout_ms: u32) {
+    fn set_nonblocking(&self) {
         unsafe {
-            let tv = esp_idf_sys::timeval {
-                tv_sec: (timeout_ms / 1000) as _,
-                tv_usec: ((timeout_ms % 1000) * 1000) as _,
-            };
-            esp_idf_sys::lwip_setsockopt(
-                self.fd,
-                esp_idf_sys::SOL_SOCKET as i32,
-                esp_idf_sys::SO_RCVTIMEO as i32,
-                &tv as *const esp_idf_sys::timeval as *const _,
-                std::mem::size_of::<esp_idf_sys::timeval>() as u32,
-            );
+            let flags = esp_idf_sys::lwip_fcntl(self.fd, esp_idf_sys::F_GETFL as i32, 0);
+            esp_idf_sys::lwip_fcntl(self.fd, esp_idf_sys::F_SETFL as i32,
+                flags | esp_idf_sys::O_NONBLOCK as i32);
         }
     }
 
-    pub fn set_send_timeout(&self, timeout_ms: u32) {
-        unsafe {
-            let tv = esp_idf_sys::timeval {
-                tv_sec: (timeout_ms / 1000) as _,
-                tv_usec: ((timeout_ms % 1000) * 1000) as _,
-            };
-            esp_idf_sys::lwip_setsockopt(
-                self.fd,
-                esp_idf_sys::SOL_SOCKET as i32,
-                esp_idf_sys::SO_SNDTIMEO as i32,
-                &tv as *const esp_idf_sys::timeval as *const _,
-                std::mem::size_of::<esp_idf_sys::timeval>() as u32,
-            );
-        }
-    }
+    unsafe fn errno() -> i32 { *esp_idf_sys::__errno() }
 
-    unsafe fn errno() -> i32 {
-        *esp_idf_sys::__errno()
+    fn is_wouldblock(errno: i32) -> bool {
+        errno == esp_idf_sys::EAGAIN as i32 || errno == esp_idf_sys::EWOULDBLOCK as i32
     }
 }
 
-impl Read for TcpConnection {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+impl AsyncRead for TcpConnection {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8])
+        -> Poll<io::Result<usize>>
+    {
         unsafe {
             let ret = esp_idf_sys::lwip_recv(
-                self.fd,
-                buf.as_mut_ptr() as *mut _,
-                buf.len(),
-                0,
+                self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0,
             );
-            if ret < 0 {
-                Err(TcpError::Recv(Self::errno()).into())
+            if ret > 0 {
+                Poll::Ready(Ok(ret as usize))
             } else if ret == 0 {
-                Err(io::Error::new(io::ErrorKind::ConnectionReset, "connection closed"))
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, "closed")))
             } else {
-                Ok(ret as usize)
+                let e = Self::errno();
+                if Self::is_wouldblock(e) {
+                    // No data yet — wake after a short delay
+                    // (lwIP doesn't support epoll/wakers, so we poll)
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Err(TcpError::Recv(e).into()))
+                }
             }
         }
     }
 }
 
-impl Write for TcpConnection {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+impl AsyncWrite for TcpConnection {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8])
+        -> Poll<io::Result<usize>>
+    {
         unsafe {
             let ret = esp_idf_sys::lwip_send(
-                self.fd,
-                buf.as_ptr() as *const _,
-                buf.len(),
-                0,
+                self.fd, buf.as_ptr() as *const _, buf.len(), 0,
             );
-            if ret < 0 {
-                Err(TcpError::Send(Self::errno()).into())
+            if ret >= 0 {
+                Poll::Ready(Ok(ret as usize))
             } else {
-                Ok(ret as usize)
+                let e = Self::errno();
+                if Self::is_wouldblock(e) {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Err(TcpError::Send(e).into()))
+                }
             }
         }
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(()) // TCP_NODELAY is set, no buffering
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(())) // TCP_NODELAY
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        unsafe { esp_idf_sys::lwip_shutdown(self.fd, 2); }
+        Poll::Ready(Ok(()))
     }
 }
 
 impl Drop for TcpConnection {
     fn drop(&mut self) {
-        unsafe {
-            esp_idf_sys::lwip_close(self.fd);
-        }
+        unsafe { esp_idf_sys::lwip_close(self.fd); }
     }
 }
