@@ -47,7 +47,7 @@ impl YamuxStream {
             let mut header = [0u8; FRAME_HEADER_SIZE];
             self.inner.read_exact(&mut header).await.map_err(StreamError::IoError)?;
 
-            let payload_len = u16::from_le_bytes([header[14], header[15]]) as usize;
+            let payload_len = u16::from_le_bytes([header[14], header[15]]) as usize * 4;
             let mut buf = Vec::with_capacity(FRAME_HEADER_SIZE + payload_len);
             buf.extend_from_slice(&header);
             if payload_len > 0 {
