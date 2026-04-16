@@ -1,4 +1,4 @@
-use network_transport::{Frame, NodeMsg, endpoint, SVC_NODE, NODE_CONC};
+use network_transport::{NodeMsg, endpoint, SVC_NODE, SVC_ASR, NODE_CONC};
 
 use crate::ffi::UiHandle;
 
@@ -34,20 +34,19 @@ fn try_connect(host: &str, port: u16, ping_interval_ms: u32, ui: &UiHandle) -> R
 
     let (_session, mut stream) = crate::yamux_session::YamuxSession::new(conn)
         .map_err(|e| format!("Yamux: {e}"))?;
-    ui.log("Yamux ok");
 
-    // Register with concentrator (first frame on stream 0)
+    // Register
     let reg = serde_json::json!({
         "type": "Register",
         "label": "esp-box-3",
         "roles": 0u64,
         "entries": []
     }).to_string();
-    stream.send_frame(&Frame::jsonl(
+    stream.send_frame(&network_transport::Frame::jsonl(
         endpoint(0, SVC_NODE),
         endpoint(NODE_CONC, SVC_NODE),
         &reg,
-    )).map_err(|e| format!("Reg send: {e}"))?;
+    )).map_err(|e| format!("Reg: {e}"))?;
     ui.log("Registered");
 
     // Wait for NodeAssigned
@@ -59,8 +58,34 @@ fn try_connect(host: &str, port: u16, ping_interval_ms: u32, ui: &UiHandle) -> R
     };
     ui.log(&format!("Node #{}", node_id));
 
-    // Ping/pong loop
-    let mut handler = crate::ping_pong::PingPongHandler::new(ping_interval_ms, 5000);
-    handler.set_node_id(node_id);
-    handler.run(&mut stream, ui).map_err(|e| format!("{e}"))
+    // Resolve ASR service
+    let asr_ep = crate::asr_client::resolve_asr(&mut stream, node_id, ui);
+
+    // Voice loop: capture utterances and send to ASR
+    if let Some((_asr_node, asr_endpoint)) = asr_ep {
+        let from_ep = endpoint(node_id, SVC_ASR);
+        ui.log("Voice ready");
+
+        loop {
+            // Capture utterance (blocks until speech detected + silence)
+            let samples = crate::audio_capture::capture_utterance(ui);
+
+            // Send to ASR service
+            crate::asr_client::send_utterance(
+                &mut stream, from_ep, asr_endpoint, &samples, ui,
+            );
+
+            // Brief delay before next capture
+            unsafe {
+                esp_idf_sys::esp_task_wdt_reset();
+                esp_idf_sys::vTaskDelay(10);
+            }
+        }
+    } else {
+        ui.log("No ASR service — ping only");
+        // Fall back to ping/pong
+        let mut handler = crate::ping_pong::PingPongHandler::new(ping_interval_ms, 5000);
+        handler.set_node_id(node_id);
+        handler.run(&mut stream, ui).map_err(|e| format!("{e}"))
+    }
 }

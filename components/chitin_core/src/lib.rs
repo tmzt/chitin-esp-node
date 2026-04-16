@@ -4,17 +4,18 @@ pub mod ping_pong;
 pub mod tcp_transport;
 pub mod yamux_session;
 pub mod yamux_stream;
+pub mod audio_capture;
+pub mod asr_client;
 
-use esp_idf_sys as _; // binstart: generates app_main → calls main()
+use esp_idf_sys as _;
 
-// Concentrator connection defaults (override via sdkconfig)
-const CONCENTRATOR_IP: &str = "backend.chitin.sh";
+const CONCENTRATOR_HOST: &str = "backend.chitin.sh";
 const CONCENTRATOR_PORT: u16 = 51820;
 const PING_INTERVAL_MS: u32 = 10_000;
 
 #[no_mangle]
 extern "C" fn main() {
-    // NVS init (required for WiFi credentials)
+    // NVS init
     unsafe {
         let ret = esp_idf_sys::nvs_flash_init();
         if ret == esp_idf_sys::ESP_ERR_NVS_NO_FREE_PAGES
@@ -25,18 +26,21 @@ extern "C" fn main() {
         }
     }
 
-    // Initialize BSP display and LVGL UI (C++)
+    // Display + WiFi
     unsafe { ffi::ui_init(); }
-
     let ui = ffi::UiHandle::new();
     ui.set_wifi_status("Disconnected");
 
-    // Connect to WiFi (C++, blocks until IP obtained)
     unsafe { ffi::wifi_station_init(); }
     ui.set_wifi_status("Connected");
 
-    ui.log("Rust main: WiFi connected, starting node");
+    // Init microphone
+    if audio_capture::init() {
+        ui.log("Mic ready");
+    } else {
+        ui.log("Mic init failed!");
+    }
 
-    // Node main loop — connects to concentrator, runs ping/pong, never returns
-    node::run(CONCENTRATOR_IP, CONCENTRATOR_PORT, PING_INTERVAL_MS, &ui);
+    // Node main loop
+    node::run(CONCENTRATOR_HOST, CONCENTRATOR_PORT, PING_INTERVAL_MS, &ui);
 }
