@@ -113,20 +113,52 @@ fn message_loop(stream: &mut YamuxStream, state: &mut NodeState, ui: &UiHandle) 
             asr_resolved = true;
         }
 
-        // If ASR is resolved and mic is ready, capture and send
+        // Push-to-talk: red button held → capture audio → send on release
         if let (Some(_asr_node), Some(asr_ep)) = (state.asr_node, state.asr_endpoint) {
             if !voice_active {
                 voice_active = true;
-                ui.log("Voice ready");
+                ui.log("Voice ready — hold red button to talk");
             }
 
-            // Check for audio — non-blocking (just read one chunk for RMS display)
-            if let Some((_, rms)) = crate::audio_capture::read_chunk() {
-                ui.set_rms(rms);
+            // Update mic state display
+            if crate::audio_capture::is_muted() {
+                ui.set_mic_state(crate::ffi::MicState::Muted);
+            }
 
-                // TODO: Full VAD + utterance capture runs here
-                // For now just show RMS — utterance capture needs a separate task
-                // to avoid blocking the message receive loop
+            if crate::audio_capture::button_pressed() {
+                ui.set_mic_state(crate::ffi::MicState::Listening);
+                ui.set_result("Listening...");
+
+                // Capture while button is held
+                let mut utterance: Vec<f32> = Vec::new();
+                while crate::audio_capture::button_pressed() {
+                    if let Some((chunk, rms)) = crate::audio_capture::read_chunk() {
+                        ui.set_rms(rms);
+                        utterance.extend_from_slice(&chunk);
+                    }
+                    unsafe { esp_idf_sys::esp_task_wdt_reset(); }
+                }
+
+                ui.set_mic_state(crate::ffi::MicState::Idle);
+                ui.set_rms(0.0);
+
+                let duration = utterance.len() as f32 / 16000.0;
+                if duration > 0.3 {
+                    ui.set_result("Processing...");
+                    ui.log(&format!("{:.1}s audio", duration));
+
+                    // Build and send PCMf frame
+                    let payload = audio_frame_payload(16000, &utterance);
+                    let from_ep = endpoint(state.node_id, SVC_ASR);
+                    let frame = Frame::raw(from_ep, asr_ep, payload);
+                    if let Err(e) = stream.send_frame(&frame) {
+                        ui.log(&format!("Send: {e}"));
+                        ui.set_result("");
+                    }
+                    // Response will arrive in the dispatch loop
+                } else {
+                    ui.set_result("");
+                }
             }
         }
 

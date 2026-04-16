@@ -164,13 +164,19 @@ void ui_set_rms(float rms)
     bsp_display_unlock();
 }
 
-void ui_set_listening(int active)
+void ui_set_listening(int state)
 {
     bsp_display_lock(0);
-    if (active) {
+    if (state == 2) {
+        // Muted
+        lv_label_set_text(lbl_listening, LV_SYMBOL_MUTE " MUTED");
+        lv_obj_set_style_text_color(lbl_listening, lv_color_make(0xFF, 0x80, 0x00), 0);
+    } else if (state == 1) {
+        // Listening
         lv_label_set_text(lbl_listening, LV_SYMBOL_AUDIO " LISTENING");
         lv_obj_set_style_text_color(lbl_listening, lv_color_make(0xFF, 0x40, 0x40), 0);
     } else {
+        // Idle
         lv_label_set_text(lbl_listening, LV_SYMBOL_AUDIO " IDLE");
         lv_obj_set_style_text_color(lbl_listening, lv_color_make(0x60, 0x60, 0x60), 0);
     }

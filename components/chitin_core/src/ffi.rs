@@ -51,7 +51,15 @@ impl UiHandle {
         unsafe { ui_set_rms(rms); }
     }
 
-    pub fn set_listening(&self, active: bool) {
-        unsafe { ui_set_listening(if active { 1 } else { 0 }); }
+    pub fn set_mic_state(&self, state: MicState) {
+        unsafe { ui_set_listening(state as i32); }
     }
+}
+
+#[repr(i32)]
+#[derive(Clone, Copy)]
+pub enum MicState {
+    Idle = 0,
+    Listening = 1,
+    Muted = 2,
 }
