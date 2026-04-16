@@ -1,0 +1,42 @@
+{
+  "project": "chitin-esp-node",
+  "current_spec": "SPEC_sharp-apex.md",
+  "current_plan": "PLAN_sharp-apex_7.md",
+  "history": [
+    {
+      "spec": "SPEC_sharp-apex.md",
+      "plan": "PLAN_sharp-apex.md",
+      "ts": "1744339800"
+    },
+    {
+      "spec": "SPEC_sharp-apex.md",
+      "plan": "PLAN_sharp-apex_2.md",
+      "ts": "1775943752"
+    },
+    {
+      "spec": "SPEC_sharp-apex.md",
+      "plan": "PLAN_sharp-apex_3.md",
+      "ts": "1775974112"
+    },
+    {
+      "spec": "SPEC_sharp-apex.md",
+      "plan": "PLAN_sharp-apex_4.md",
+      "ts": "1776000000"
+    },
+    {
+      "spec": "SPEC_sharp-apex.md",
+      "plan": "PLAN_sharp-apex_5.md",
+      "ts": "1776142720"
+    },
+    {
+      "spec": "SPEC_sharp-apex.md",
+      "plan": "PLAN_sharp-apex_6.md",
+      "ts": "1776143333"
+    },
+    {
+      "spec": "SPEC_sharp-apex.md",
+      "plan": "PLAN_sharp-apex_7.md",
+      "ts": "1776143947"
+    }
+  ]
+}

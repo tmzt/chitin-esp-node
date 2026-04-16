@@ -17,7 +17,8 @@ set(RUST_LIB "${RUST_LIB_DIR}/libchitin_core.a")
 # Build the Rust static library
 add_custom_command(
     OUTPUT ${RUST_LIB}
-    COMMAND cargo build --release --target ${RUST_TARGET}
+    COMMAND ${CMAKE_COMMAND} -E env --unset=IDF_PATH --unset=ESP_IDF_VERSION --unset=VIRTUAL_ENV
+            cargo +esp build --release --target ${RUST_TARGET} -Zbuild-std=std,panic_abort
     WORKING_DIRECTORY ${RUST_BUILD_DIR}
     COMMENT "Building chitin_core Rust library"
     VERBATIM

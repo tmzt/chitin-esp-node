@@ -2,9 +2,15 @@
 
 #include <cstdio>
 #include <cstring>
+#include <inttypes.h>
 #include "esp_log.h"
+
+// Suppress LVGL v9 enum deprecation warnings (in their headers, not our code)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-enum-enum-conversion"
 #include "bsp/esp-bsp.h"
 #include "lvgl.h"
+#pragma GCC diagnostic pop
 
 static const char *TAG = "display-ui";
 
@@ -30,8 +36,8 @@ static void uptime_timer_cb(lv_timer_t *timer)
     uptime_seconds++;
     uint32_t mins = uptime_seconds / 60;
     uint32_t secs = uptime_seconds % 60;
-    char buf[16];
-    snprintf(buf, sizeof(buf), "Up: %um%02us", mins, secs);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "Up: %" PRIu32 "m%02" PRIu32 "s", mins, secs);
     lv_label_set_text(lbl_uptime, buf);
 }
 
@@ -65,17 +71,17 @@ void ui_init(void)
     lbl_wifi_status = lv_label_create(status_bar);
     lv_label_set_text(lbl_wifi_status, "WiFi: --");
     lv_obj_set_style_text_color(lbl_wifi_status, lv_color_white(), 0);
-    lv_obj_set_style_text_font(lbl_wifi_status, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_font(lbl_wifi_status, &lv_font_montserrat_14, 0);
 
     lbl_conn_status = lv_label_create(status_bar);
     lv_label_set_text(lbl_conn_status, "TCP: Disconnected");
     lv_obj_set_style_text_color(lbl_conn_status, lv_color_make(0xFF, 0x80, 0x00), 0);
-    lv_obj_set_style_text_font(lbl_conn_status, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_font(lbl_conn_status, &lv_font_montserrat_14, 0);
 
     lbl_uptime = lv_label_create(status_bar);
     lv_label_set_text(lbl_uptime, "Up: 0m00s");
     lv_obj_set_style_text_color(lbl_uptime, lv_color_make(0x80, 0x80, 0x80), 0);
-    lv_obj_set_style_text_font(lbl_uptime, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_font(lbl_uptime, &lv_font_montserrat_14, 0);
 
     // === RTT panel (middle, 60px) ===
     lv_obj_t *rtt_panel = lv_obj_create(scr);
@@ -120,7 +126,7 @@ void ui_init(void)
     lv_textarea_set_text(ta_log, "");
     lv_obj_set_style_bg_color(ta_log, lv_color_black(), 0);
     lv_obj_set_style_text_color(ta_log, lv_color_make(0xC0, 0xC0, 0xC0), 0);
-    lv_obj_set_style_text_font(ta_log, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(ta_log, &lv_font_montserrat_14, 0);
     lv_obj_set_style_border_width(ta_log, 0, 0);
     lv_textarea_set_cursor_click_pos(ta_log, false);
     lv_obj_clear_flag(ta_log, LV_OBJ_FLAG_CLICK_FOCUSABLE);
