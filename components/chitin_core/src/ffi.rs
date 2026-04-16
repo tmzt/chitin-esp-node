@@ -1,5 +1,4 @@
 use std::ffi::{c_char, CStr};
-use std::os::raw::c_uint;
 
 use crate::node;
 

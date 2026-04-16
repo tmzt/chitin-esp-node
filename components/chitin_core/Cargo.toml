@@ -7,11 +7,16 @@ edition = "2021"
 crate-type = ["staticlib"]
 
 [dependencies]
-network_transport = { path = "../../../network_transport" }
+network_transport = { path = "/Users/tmeade/src/memory-core-demo/network_transport" }
 yamux = "0.13"
 log = "0.4"
+serde_json = "1"
 esp-idf-sys = { version = "0.35", features = ["binstart"] }
-futures = { version = "0.3", default-features = false, features = ["executor"] }
+futures = { version = "0.3", default-features = false, features = ["async-await", "std"] }
 
 [build-dependencies]
 cbindgen = "0.26"
+
+[package.metadata.esp-idf-sys]
+esp_idf_version = "v5.4"
+esp_idf_cmake_generator = "Ninja"

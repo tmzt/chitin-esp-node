@@ -120,8 +120,8 @@ impl TcpConnection {
     pub fn set_recv_timeout(&self, timeout_ms: u32) {
         unsafe {
             let tv = esp_idf_sys::timeval {
-                tv_sec: (timeout_ms / 1000) as i32,
-                tv_usec: ((timeout_ms % 1000) * 1000) as i32,
+                tv_sec: (timeout_ms / 1000) as _,
+                tv_usec: ((timeout_ms % 1000) * 1000) as _,
             };
             esp_idf_sys::lwip_setsockopt(
                 self.fd,
@@ -136,8 +136,8 @@ impl TcpConnection {
     pub fn set_send_timeout(&self, timeout_ms: u32) {
         unsafe {
             let tv = esp_idf_sys::timeval {
-                tv_sec: (timeout_ms / 1000) as i32,
-                tv_usec: ((timeout_ms % 1000) * 1000) as i32,
+                tv_sec: (timeout_ms / 1000) as _,
+                tv_usec: ((timeout_ms % 1000) * 1000) as _,
             };
             esp_idf_sys::lwip_setsockopt(
                 self.fd,
