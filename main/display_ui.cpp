@@ -36,8 +36,23 @@ static volatile int touch_talk_state = 0;
 static volatile uint32_t last_release_ms = 0;
 #define TALK_RELEASE_DEBOUNCE_MS 200
 
+// Hold-to-record: a one-shot LVGL timer armed on PRESSED, cancelled on
+// RELEASED/PRESS_LOST. When it fires we latch record_requested=1, which
+// Rust drains via ui_take_record_request() and starts capturing.
+static lv_timer_t *hold_timer = nullptr;
+static volatile int record_requested = 0;
+#define HOLD_RECORD_TRIGGER_MS 10000
+
 static inline uint32_t now_ms_mono(void) {
     return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static void hold_timer_cb(lv_timer_t *)
+{
+    record_requested = 1;
+    // One-shot: clear our handle so RELEASED doesn't try to re-delete.
+    hold_timer = nullptr;
+    ESP_LOGI(TAG, "hold timer fired → RECORD requested");
 }
 
 // ── Status strings ─────────────────────────────────────────────────────
@@ -87,13 +102,23 @@ static void talk_btn_event_cb(lv_event_t *e)
         last_release_ms = 0; // invalidate pending debounce
         lv_obj_set_style_bg_color(btn_talk, lv_color_make(0xFF, 0x30, 0x30), 0);
         lv_obj_set_style_border_color(btn_talk, lv_color_make(0xFF, 0x60, 0x60), 0);
-        ESP_LOGI(TAG, "touch PRESSED");
+        ESP_LOGI(TAG, "touch PRESSED — arming %dms hold timer", HOLD_RECORD_TRIGGER_MS);
+        // Arm the one-shot hold timer. If it's somehow already alive
+        // (double PRESSED without intervening RELEASED), replace it.
+        if (hold_timer) { lv_timer_del(hold_timer); hold_timer = nullptr; }
+        hold_timer = lv_timer_create(hold_timer_cb, HOLD_RECORD_TRIGGER_MS, nullptr);
+        lv_timer_set_repeat_count(hold_timer, 1);
     } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         touch_talk_state = 0;
         last_release_ms = now_ms_mono();
         lv_obj_set_style_bg_color(btn_talk, lv_color_make(0xC0, 0x20, 0x20), 0);
         lv_obj_set_style_border_color(btn_talk, lv_color_make(0x40, 0xC0, 0x40), 0);
         ESP_LOGI(TAG, "touch %s", code == LV_EVENT_RELEASED ? "RELEASED" : "PRESS_LOST");
+        // Cancel any pending hold timer — short press = no record request.
+        if (hold_timer) {
+            lv_timer_del(hold_timer);
+            hold_timer = nullptr;
+        }
     }
 }
 
@@ -382,6 +407,16 @@ int ui_talk_pressed(void)
         if (elapsed < TALK_RELEASE_DEBOUNCE_MS) return 1;
     }
     return 0;
+}
+
+// Drain the one-shot record-request latch. Returns 1 exactly once per
+// hold-timer firing, 0 otherwise. Declared volatile-safe single-reader
+// (only the Rust node loop calls this).
+int ui_take_record_request(void)
+{
+    int v = record_requested;
+    if (v) record_requested = 0;
+    return v;
 }
 
 // ── Log (serial-only; on-screen log pane was removed) ──────────────────

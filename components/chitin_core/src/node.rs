@@ -17,12 +17,6 @@ const RESOLVE_ASR_JSON: &str = r#"{"type":"ResolveService","service":10}"#;
 #[cfg(feature = "audio")]
 const RESOLVE_RETRY_MS: u32 = 3_000;
 
-/// Button must be continuously held this long before recording starts.
-/// Deliberately high to gate out flaky touch bursts while we iterate on
-/// the button path; lower when the input layer is trusted.
-#[cfg(feature = "audio")]
-const HOLD_RECORD_TRIGGER_MS: u32 = 10_000;
-
 #[cfg(feature = "audio")]
 const MAX_REC_SAMPLES: usize = 80_000; // 5 s @ 16 kHz
 
@@ -195,28 +189,24 @@ enum TalkAction {
 
 #[cfg(feature = "audio")]
 struct TalkMachine {
-    press_start_ms: Option<u32>,
     recording: bool,
     buf: Vec<i16>,
     last_muted: bool,
-    /// Last whole-second mark we've surfaced during the hold window,
-    /// so we only re-log/redraw when the countdown digit changes.
-    last_hold_shown_s: u32,
 }
 
 #[cfg(feature = "audio")]
 impl TalkMachine {
     fn new() -> Self {
         Self {
-            press_start_ms: None,
             recording: false,
             buf: Vec::with_capacity(MAX_REC_SAMPLES),
             last_muted: false,
-            last_hold_shown_s: 0,
         }
     }
 
-    fn tick(&mut self, ui: &UiHandle, now: u32) -> TalkAction {
+    fn tick(&mut self, ui: &UiHandle, _now: u32) -> TalkAction {
+        // Mute transitions update the button styling; also cancel any
+        // in-progress record so we don't keep appending silence.
         let muted = crate::audio_capture::is_muted();
         if muted != self.last_muted {
             ui.set_mic_state(if muted {
@@ -227,70 +217,42 @@ impl TalkMachine {
             self.last_muted = muted;
         }
         if muted {
-            // Mute overrides anything else; release any in-progress state.
-            if self.press_start_ms.is_some() || self.recording {
-                self.reset(ui);
-            }
+            if self.recording { self.reset(ui); }
+            // Drop any stale record request while muted.
+            let _ = ui.take_record_request();
             return TalkAction::None;
         }
 
         let pressed = crate::audio_capture::button_pressed() || ui.talk_pressed();
 
-        match self.press_start_ms {
-            None if pressed => {
-                // Rising edge — start counting the hold.
-                self.press_start_ms = Some(now);
-                self.last_hold_shown_s = 0;
-                ui.log("talk: press");
-                ui.set_asr_text(&format!("hold {}s to record…", HOLD_RECORD_TRIGGER_MS / 1000));
-                TalkAction::None
+        if !self.recording {
+            // The LVGL timer in display_ui.cpp decides when to start.
+            // Consume the one-shot latch on each tick; if set, flip to
+            // recording. Ignore stale latches that arrive while the
+            // finger has already lifted.
+            if ui.take_record_request() && pressed {
+                self.start_recording(ui);
             }
-            Some(start) if pressed && !self.recording => {
-                // Still holding, not yet recording — check trigger threshold.
-                let held_ms = now.wrapping_sub(start);
-                // Surface a countdown once per second so the hold is visible.
-                let held_s = held_ms / 1000;
-                if held_s != self.last_hold_shown_s {
-                    self.last_hold_shown_s = held_s;
-                    let remain = (HOLD_RECORD_TRIGGER_MS / 1000).saturating_sub(held_s);
-                    if remain > 0 {
-                        ui.set_asr_text(&format!("hold {}s…", remain));
-                    }
-                }
-                if held_ms >= HOLD_RECORD_TRIGGER_MS {
-                    self.start_recording(ui);
-                }
-                TalkAction::None
-            }
-            Some(_) if pressed && self.recording => {
-                // Recording — capture a chunk and update RMS.
-                self.capture_chunk(ui);
-                TalkAction::None
-            }
-            Some(_) if !pressed && self.recording => {
-                // Released while recording — finalize.
-                let samples = std::mem::take(&mut self.buf);
-                ui.log(&format!("talk: release ({} samples)", samples.len()));
-                ui.set_asr_text("sending…");
-                self.reset(ui);
-                TalkAction::Finished(samples)
-            }
-            Some(_) if !pressed && !self.recording => {
-                // Released before hitting threshold — nothing to send.
-                ui.log("talk: released before trigger");
-                ui.set_asr_text("");
-                self.reset(ui);
-                TalkAction::None
-            }
-            _ => TalkAction::None,
+            return TalkAction::None;
         }
+
+        // Recording: keep capturing until the finger lifts.
+        if !pressed {
+            let samples = std::mem::take(&mut self.buf);
+            ui.log(&format!("talk: release ({} samples)", samples.len()));
+            ui.set_asr_text("sending…");
+            self.reset(ui);
+            return TalkAction::Finished(samples);
+        }
+        self.capture_chunk(ui);
+        TalkAction::None
     }
 
     fn start_recording(&mut self, ui: &UiHandle) {
         self.recording = true;
         self.buf.clear();
         ui.set_mic_state(crate::ffi::MicState::Listening);
-        ui.log(&format!("hold {}s → recording", HOLD_RECORD_TRIGGER_MS / 1000));
+        ui.log("record start");
         ui.set_asr_text("recording…");
     }
 
@@ -313,7 +275,6 @@ impl TalkMachine {
     }
 
     fn reset(&mut self, ui: &UiHandle) {
-        self.press_start_ms = None;
         self.recording = false;
         self.buf.clear();
         ui.set_mic_state(if self.last_muted {
