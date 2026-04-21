@@ -6,6 +6,14 @@ edition = "2021"
 [lib]
 crate-type = ["staticlib"]
 
+[features]
+default = ["audio"]
+# "audio" enables the I2S microphone capture path, the push-to-talk loop,
+# and the SVC_ASR frame-send logic. Disable (via --no-default-features) on
+# boards without a codec to drop the 160 KB audio capture buffer and the
+# voice path entirely.
+audio = []
+
 [dependencies]
 network_transport = { path = "/Users/tmeade/src/memory-core-demo/network_transport" }
 yamux = "0.13"

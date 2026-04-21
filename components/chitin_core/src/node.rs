@@ -1,19 +1,24 @@
 use network_transport::{
-    Frame, NodeMsg, endpoint, SVC_NODE, SVC_ASR, NODE_CONC,
-    audio_frame_payload,
+    Frame, NodeMsg, endpoint, SVC_NODE, NODE_CONC,
 };
+#[cfg(feature = "audio")]
+use network_transport::{SVC_ASR, audio_frame_payload};
 
 use crate::ffi::UiHandle;
 use crate::yamux_stream::YamuxStream;
 
 // Static JSON strings — no allocation
 const PING_JSON: &str = r#"{"type":"Ping"}"#;
+#[cfg(feature = "audio")]
 const RESOLVE_ASR_JSON: &str = r#"{"type":"ResolveService","service":10}"#;
 
 struct NodeState {
     node_id: u8,
+    #[cfg(feature = "audio")]
     asr_node: Option<u8>,
+    #[cfg(feature = "audio")]
     asr_endpoint: Option<u16>,
+    #[cfg(feature = "audio")]
     asr_resolved: bool,
     ping_seq: u32,
     ping_interval_ms: u32,
@@ -63,8 +68,11 @@ fn try_session(host: &str, port: u16, ping_interval_ms: u32, ui: &UiHandle) -> R
 
     let mut state = NodeState {
         node_id: 0,
+        #[cfg(feature = "audio")]
         asr_node: None,
+        #[cfg(feature = "audio")]
         asr_endpoint: None,
+        #[cfg(feature = "audio")]
         asr_resolved: false,
         ping_seq: 0,
         ping_interval_ms,
@@ -81,11 +89,16 @@ fn message_loop(
 ) -> Result<(), String> {
     use crate::yamux_session::ConnState;
     let mut last_ping_ms: u32 = 0;
-    let mut voice_active = false;
 
-    // Pre-allocate audio capture buffer (reused each recording)
+    // Pre-allocate audio capture buffer (reused each recording).
+    // Feature-gated: ~160 KB heap; skipped on boards without a codec.
+    #[cfg(feature = "audio")]
+    let mut voice_active = false;
+    #[cfg(feature = "audio")]
     const MAX_SAMPLES: usize = 80000; // 5 seconds
+    #[cfg(feature = "audio")]
     let mut i16_buf = vec![0i16; MAX_SAMPLES];
+    #[cfg(feature = "audio")]
     let mut i16_len: usize = 0;
 
     loop {
@@ -108,7 +121,8 @@ fn message_loop(
             last_ping_ms = now;
         }
 
-        // Resolve ASR — retry if not yet resolved
+        // Resolve ASR — retry if not yet resolved (audio builds only)
+        #[cfg(feature = "audio")]
         if state.node_id != 0 && !state.asr_resolved {
             let _ = stream.send_frame(&Frame::jsonl(
                 endpoint(state.node_id, SVC_NODE),
@@ -118,79 +132,80 @@ fn message_loop(
             state.asr_resolved = true;
         }
 
-        // Mute state (always check)
-        if crate::audio_capture::is_muted() {
-            ui.set_mic_state(crate::ffi::MicState::Muted);
-        }
-
-        // Push-to-talk (visual feedback always, send only if ASR resolved)
-        let talk = crate::audio_capture::button_pressed() || ui.talk_pressed();
-        if talk && !crate::audio_capture::is_muted() {
-            ui.set_mic_state(crate::ffi::MicState::Listening);
-            ui.set_result("Listening...");
-
-            // Capture into pre-allocated buffer
-            i16_len = 0;
-            let mut chunk = [0i16; 320];
-            let still_held = || crate::audio_capture::button_pressed() || ui.talk_pressed();
-            while still_held() && i16_len + 320 <= MAX_SAMPLES {
-                if crate::audio_capture::read_raw(&mut chunk) {
-                    i16_buf[i16_len..i16_len + 320].copy_from_slice(&chunk);
-                    i16_len += 320;
-                    let rms = (chunk.iter().map(|&s| {
-                        let f = s as f32 / 32768.0;
-                        f * f
-                    }).sum::<f32>() / 320.0).sqrt();
-                    let elapsed = i16_len as f32 / 16000.0;
-                    ui.set_rms(rms, elapsed);
-                }
-                unsafe { esp_idf_sys::vTaskDelay(1); }
+        // Push-to-talk capture + ASR send — only when built with "audio"
+        #[cfg(feature = "audio")]
+        {
+            if crate::audio_capture::is_muted() {
+                ui.set_mic_state(crate::ffi::MicState::Muted);
             }
 
-            ui.set_mic_state(crate::ffi::MicState::Idle);
-            ui.set_rms(0.0, 0.0);
+            let talk = crate::audio_capture::button_pressed() || ui.talk_pressed();
+            if talk && !crate::audio_capture::is_muted() {
+                ui.set_mic_state(crate::ffi::MicState::Listening);
+                ui.set_result("Listening...");
 
-            let duration = i16_len as f32 / 16000.0;
-            if duration > 0.3 {
-                if let (Some(_asr_node), Some(asr_ep)) = (state.asr_node, state.asr_endpoint) {
-                    if !voice_active {
-                        voice_active = true;
-                        ui.log("Voice ready");
+                i16_len = 0;
+                let mut chunk = [0i16; 320];
+                let still_held = || crate::audio_capture::button_pressed() || ui.talk_pressed();
+                while still_held() && i16_len + 320 <= MAX_SAMPLES {
+                    if crate::audio_capture::read_raw(&mut chunk) {
+                        i16_buf[i16_len..i16_len + 320].copy_from_slice(&chunk);
+                        i16_len += 320;
+                        let rms = (chunk.iter().map(|&s| {
+                            let f = s as f32 / 32768.0;
+                            f * f
+                        }).sum::<f32>() / 320.0).sqrt();
+                        let elapsed = i16_len as f32 / 16000.0;
+                        ui.set_rms(rms, elapsed);
                     }
-                    ui.set_result("Processing...");
-                    ui.log(&format!("{:.1}s {} samples", duration, i16_len));
+                    unsafe { esp_idf_sys::vTaskDelay(1); }
+                }
 
-                    let samples: Vec<f32> = i16_buf[..i16_len]
-                        .iter()
-                        .map(|&s| s as f32 / 32768.0)
-                        .collect();
-                    ui.log(&format!("f32 conv ok ({})", samples.len()));
+                ui.set_mic_state(crate::ffi::MicState::Idle);
+                ui.set_rms(0.0, 0.0);
 
-                    let payload = audio_frame_payload(16000, &samples);
-                    let payload_len = payload.len();
-                    drop(samples);
-                    ui.log(&format!("PCMf {} bytes", payload_len));
-
-                    let from_ep = endpoint(state.node_id, SVC_ASR);
-                    let frame = Frame::raw(from_ep, asr_ep, payload);
-                    ui.log(&format!("Frame → ep {:#06x}", asr_ep));
-
-                    match stream.send_frame(&frame) {
-                        Ok(()) => ui.log("Sent ok, waiting..."),
-                        Err(e) => {
-                            ui.log(&format!("Send err: {e}"));
-                            ui.set_result("");
+                let duration = i16_len as f32 / 16000.0;
+                if duration > 0.3 {
+                    if let (Some(_asr_node), Some(asr_ep)) = (state.asr_node, state.asr_endpoint) {
+                        if !voice_active {
+                            voice_active = true;
+                            ui.log("Voice ready");
                         }
+                        ui.set_result("Processing...");
+                        ui.log(&format!("{:.1}s {} samples", duration, i16_len));
+
+                        let samples: Vec<f32> = i16_buf[..i16_len]
+                            .iter()
+                            .map(|&s| s as f32 / 32768.0)
+                            .collect();
+                        ui.log(&format!("f32 conv ok ({})", samples.len()));
+
+                        let payload = audio_frame_payload(16000, &samples);
+                        let payload_len = payload.len();
+                        drop(samples);
+                        ui.log(&format!("PCMf {} bytes", payload_len));
+
+                        let from_ep = endpoint(state.node_id, SVC_ASR);
+                        let frame = Frame::raw(from_ep, asr_ep, payload);
+                        ui.log(&format!("Frame → ep {:#06x}", asr_ep));
+
+                        match stream.send_frame(&frame) {
+                            Ok(()) => ui.log("Sent ok, waiting..."),
+                            Err(e) => {
+                                ui.log(&format!("Send err: {e}"));
+                                ui.set_result("");
+                            }
+                        }
+                    } else {
+                        ui.set_result("No ASR service");
+                        ui.log("Record ok, no ASR");
+                        // Retry resolve
+                        state.asr_resolved = false;
                     }
                 } else {
-                    ui.set_result("No ASR service");
-                    ui.log("Record ok, no ASR");
-                    // Retry resolve
-                    state.asr_resolved = false;
+                    ui.log("Too short");
+                    ui.set_result("");
                 }
-            } else {
-                ui.log("Too short");
-                ui.set_result("");
             }
         }
 

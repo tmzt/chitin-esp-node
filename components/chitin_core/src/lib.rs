@@ -3,6 +3,7 @@ pub mod node;
 pub mod tcp_transport;
 pub mod yamux_session;
 pub mod yamux_stream;
+#[cfg(feature = "audio")]
 pub mod audio_capture;
 
 use esp_idf_sys as _;
@@ -30,11 +31,16 @@ extern "C" fn main() {
     unsafe { ffi::wifi_station_init(); }
     ui.set_wifi_status("Connected");
 
-    if audio_capture::init() {
-        ui.log("Mic ready");
-    } else {
-        ui.log("Mic init failed");
+    #[cfg(feature = "audio")]
+    {
+        if audio_capture::init() {
+            ui.log("Mic ready");
+        } else {
+            ui.log("Mic init failed");
+        }
     }
+    #[cfg(not(feature = "audio"))]
+    ui.log("Audio disabled (build)");
 
     node::run(CONCENTRATOR_HOST, CONCENTRATOR_PORT, PING_INTERVAL_MS, &ui);
 }
