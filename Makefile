@@ -5,6 +5,9 @@
 # BOARD selects the physical device; the chip target (esp32s3 / esp32) is
 # derived from it. Add new entries here + a matching sdkconfig.defaults.<BOARD>.
 BOARD ?= esp32s3-box3
+# Exported so main/CMakeLists.txt can derive CHITIN_BOARD_* compile defines
+# from $ENV{BOARD} — per-board C feature switches.
+export BOARD
 
 ifeq ($(BOARD),esp32s3-box3)
   TARGET := esp32s3
