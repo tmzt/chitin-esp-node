@@ -421,10 +421,11 @@ int ui_talk_pressed(void)
 
 
 // ── Log (serial-only; on-screen log pane was removed) ──────────────────
-
+// ui_log is called by Rust via FFI (ui.log("…")) — tag "rs" so Rust-
+// originated log lines stand out from C++ tags (ui / audio / sensor).
 void ui_log(const char *line)
 {
-    ESP_LOGI("node", "%s", line);
+    ESP_LOGI("rs", "%s", line);
 }
 
 // Legacy RTT display — just log it

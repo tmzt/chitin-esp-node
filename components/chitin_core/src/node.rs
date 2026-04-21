@@ -102,8 +102,12 @@ fn message_loop(
     use crate::yamux_session::ConnState;
 
     let mut last_ping_ms: u32 = 0;
+    let mut loop_ticks: u32 = 0;
+    let mut last_hb_ms: u32 = now_ms();
 
     loop {
+        loop_ticks += 1;
+
         if ConnState::from_u32(conn_state.load(std::sync::atomic::Ordering::SeqCst))
             != ConnState::Active
         {
@@ -112,6 +116,13 @@ fn message_loop(
         }
 
         let now = now_ms();
+
+        // Heartbeat every ~2 s — confirms the outer loop is actually ticking.
+        if now.wrapping_sub(last_hb_ms) >= 2_000 {
+            ui.log(&format!("tick {} ({} iter/s)", loop_ticks, loop_ticks / 2));
+            last_hb_ms = now;
+            loop_ticks = 0;
+        }
 
         send_ping_if_due(stream, state, &mut last_ping_ms, now);
 
