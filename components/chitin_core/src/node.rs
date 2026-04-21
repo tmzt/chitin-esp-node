@@ -177,14 +177,10 @@ fn resolve_asr_if_due(stream: &mut YamuxStream, state: &mut NodeState, now: u32)
 /// recording, sends it to SVC_ASR and releases the shared buffer.
 #[cfg(feature = "audio")]
 fn pump_audio(stream: &mut YamuxStream, state: &mut NodeState, ui: &UiHandle) {
-    // with_ready_recording consumes the C++ buffer and releases it when
-    // the closure returns. We convert to f32 + ship the frame inside.
-    let sent = crate::audio_capture::with_ready_recording(|samples_i16| {
+    crate::audio_capture::with_ready_recording(|samples_i16| {
+        ui.log(&format!("pump: ready {} samples", samples_i16.len()));
         send_audio(stream, state, ui, samples_i16);
     });
-    if sent.is_none() {
-        // Nothing ready this tick — common case, no-op.
-    }
 }
 
 #[cfg(feature = "audio")]
