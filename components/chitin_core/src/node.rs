@@ -17,9 +17,6 @@ const RESOLVE_ASR_JSON: &str = r#"{"type":"ResolveService","service":10}"#;
 #[cfg(feature = "audio")]
 const RESOLVE_RETRY_MS: u32 = 3_000;
 
-#[cfg(feature = "audio")]
-const MAX_REC_SAMPLES: usize = 80_000; // 5 s @ 16 kHz
-
 // ── NodeState ────────────────────────────────────────────────────────────
 
 struct NodeState {
@@ -105,8 +102,6 @@ fn message_loop(
     use crate::yamux_session::ConnState;
 
     let mut last_ping_ms: u32 = 0;
-    #[cfg(feature = "audio")]
-    let mut talk = TalkMachine::new();
 
     loop {
         if ConnState::from_u32(conn_state.load(std::sync::atomic::Ordering::SeqCst))
@@ -124,10 +119,7 @@ fn message_loop(
         resolve_asr_if_due(stream, state, now);
 
         #[cfg(feature = "audio")]
-        match talk.tick(ui, now) {
-            TalkAction::Finished(samples) => send_audio(stream, state, ui, &samples),
-            TalkAction::None => {}
-        }
+        pump_audio(stream, state, ui);
 
         match stream.recv_frame() {
             Ok(frame) => dispatch_frame(&frame, state, ui),
@@ -179,110 +171,19 @@ fn resolve_asr_if_due(stream: &mut YamuxStream, state: &mut NodeState, now: u32)
     state.asr.last_resolve_ms = now;
 }
 
-// ── Audio / push-to-talk state machine ───────────────────────────────────
+// ── Audio bridge — capture owned by C++, Rust just ships the buffer ─────
 
+/// Called once per outer loop tick. If the C++ capture task has a ready
+/// recording, sends it to SVC_ASR and releases the shared buffer.
 #[cfg(feature = "audio")]
-enum TalkAction {
-    None,
-    Finished(Vec<i16>),
-}
-
-#[cfg(feature = "audio")]
-struct TalkMachine {
-    recording: bool,
-    buf: Vec<i16>,
-    last_muted: bool,
-}
-
-#[cfg(feature = "audio")]
-impl TalkMachine {
-    fn new() -> Self {
-        Self {
-            recording: false,
-            buf: Vec::with_capacity(MAX_REC_SAMPLES),
-            last_muted: false,
-        }
-    }
-
-    fn tick(&mut self, ui: &UiHandle, _now: u32) -> TalkAction {
-        // Mute transitions update the button styling; also cancel any
-        // in-progress record so we don't keep appending silence.
-        let muted = crate::audio_capture::is_muted();
-        if muted != self.last_muted {
-            ui.set_mic_state(if muted {
-                crate::ffi::MicState::Muted
-            } else {
-                crate::ffi::MicState::Idle
-            });
-            self.last_muted = muted;
-        }
-        if muted {
-            if self.recording { self.reset(ui); }
-            // Drop any stale record request while muted.
-            let _ = ui.take_record_request();
-            return TalkAction::None;
-        }
-
-        let pressed = crate::audio_capture::button_pressed() || ui.talk_pressed();
-
-        if !self.recording {
-            // The LVGL timer in display_ui.cpp decides when to start.
-            // Consume the one-shot latch on each tick; if set, flip to
-            // recording. Ignore stale latches that arrive while the
-            // finger has already lifted.
-            if ui.take_record_request() && pressed {
-                self.start_recording(ui);
-            }
-            return TalkAction::None;
-        }
-
-        // Recording: keep capturing until the finger lifts.
-        if !pressed {
-            let samples = std::mem::take(&mut self.buf);
-            ui.log(&format!("talk: release ({} samples)", samples.len()));
-            ui.set_asr_text("sending…");
-            self.reset(ui);
-            return TalkAction::Finished(samples);
-        }
-        self.capture_chunk(ui);
-        TalkAction::None
-    }
-
-    fn start_recording(&mut self, ui: &UiHandle) {
-        self.recording = true;
-        self.buf.clear();
-        ui.set_mic_state(crate::ffi::MicState::Listening);
-        ui.log("record start");
-        ui.set_asr_text("recording…");
-    }
-
-    fn capture_chunk(&mut self, ui: &UiHandle) {
-        if self.buf.len() + 320 > MAX_REC_SAMPLES {
-            return; // ring-buffer full — just stop appending until release
-        }
-        let mut chunk = [0i16; 320];
-        if !crate::audio_capture::read_raw(&mut chunk) {
-            return;
-        }
-        self.buf.extend_from_slice(&chunk);
-        let sum_sq: f32 = chunk.iter().map(|&s| {
-            let f = s as f32 / 32768.0;
-            f * f
-        }).sum();
-        let rms = (sum_sq / 320.0).sqrt();
-        let elapsed = self.buf.len() as f32 / 16_000.0;
-        ui.set_rms(rms, elapsed);
-    }
-
-    fn reset(&mut self, ui: &UiHandle) {
-        self.recording = false;
-        self.buf.clear();
-        ui.set_mic_state(if self.last_muted {
-            crate::ffi::MicState::Muted
-        } else {
-            crate::ffi::MicState::Idle
-        });
-        ui.set_rms(0.0, 0.0);
+fn pump_audio(stream: &mut YamuxStream, state: &mut NodeState, ui: &UiHandle) {
+    // with_ready_recording consumes the C++ buffer and releases it when
+    // the closure returns. We convert to f32 + ship the frame inside.
+    let sent = crate::audio_capture::with_ready_recording(|samples_i16| {
+        send_audio(stream, state, ui, samples_i16);
+    });
+    if sent.is_none() {
+        // Nothing ready this tick — common case, no-op.
     }
 }
 

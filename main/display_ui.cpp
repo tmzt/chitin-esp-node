@@ -1,4 +1,5 @@
 #include "display_ui.h"
+#include "audio_capture.h"
 #include "sensor_state.h"
 #include "sensor_task.h"
 
@@ -37,11 +38,13 @@ static volatile uint32_t last_release_ms = 0;
 #define TALK_RELEASE_DEBOUNCE_MS 200
 
 // Hold-to-record: a one-shot LVGL timer armed on PRESSED, cancelled on
-// RELEASED/PRESS_LOST. When it fires we latch record_requested=1, which
-// Rust drains via ui_take_record_request() and starts capturing.
+// RELEASED/PRESS_LOST. When it fires we kick audio_record_start() directly;
+// the audio capture task (in audio_capture.cpp) fills the shared buffer.
+// On release we call audio_record_stop() which flips the capture task into
+// "flush last chunk + mark ready". Rust drains via audio_record_peek().
 static lv_timer_t *hold_timer = nullptr;
-static volatile int record_requested = 0;
-#define HOLD_RECORD_TRIGGER_MS 10000
+static bool record_active = false;    // true between audio_record_start and _stop
+#define HOLD_RECORD_TRIGGER_MS 2000
 
 static inline uint32_t now_ms_mono(void) {
     return (uint32_t)(esp_timer_get_time() / 1000);
@@ -49,10 +52,11 @@ static inline uint32_t now_ms_mono(void) {
 
 static void hold_timer_cb(lv_timer_t *)
 {
-    record_requested = 1;
     // One-shot: clear our handle so RELEASED doesn't try to re-delete.
     hold_timer = nullptr;
-    ESP_LOGI(TAG, "hold timer fired → RECORD requested");
+    ESP_LOGI(TAG, "hold timer fired → record start");
+    audio_record_start();
+    record_active = true;
 }
 
 // ── Status strings ─────────────────────────────────────────────────────
@@ -118,6 +122,12 @@ static void talk_btn_event_cb(lv_event_t *e)
         if (hold_timer) {
             lv_timer_del(hold_timer);
             hold_timer = nullptr;
+        }
+        // If a recording was in progress, stop it — capture task flushes
+        // and marks ready for Rust.
+        if (record_active) {
+            record_active = false;
+            audio_record_stop();
         }
     }
 }
@@ -409,15 +419,6 @@ int ui_talk_pressed(void)
     return 0;
 }
 
-// Drain the one-shot record-request latch. Returns 1 exactly once per
-// hold-timer firing, 0 otherwise. Declared volatile-safe single-reader
-// (only the Rust node loop calls this).
-int ui_take_record_request(void)
-{
-    int v = record_requested;
-    if (v) record_requested = 0;
-    return v;
-}
 
 // ── Log (serial-only; on-screen log pane was removed) ──────────────────
 

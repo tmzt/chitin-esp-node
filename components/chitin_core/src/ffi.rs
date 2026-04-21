@@ -13,7 +13,6 @@ extern "C" {
     pub fn ui_set_rms(rms: f32, elapsed_s: f32);
     pub fn ui_set_listening(active: i32);
     pub fn ui_talk_pressed() -> i32;
-    pub fn ui_take_record_request() -> i32;
     pub fn wifi_station_init();
 }
 
@@ -71,12 +70,6 @@ impl UiHandle {
 
     pub fn talk_pressed(&self) -> bool {
         unsafe { ui_talk_pressed() != 0 }
-    }
-
-    /// Returns true exactly once per hold-timer firing (drains the
-    /// record-request latch in display_ui.cpp).
-    pub fn take_record_request(&self) -> bool {
-        unsafe { ui_take_record_request() != 0 }
     }
 }
 

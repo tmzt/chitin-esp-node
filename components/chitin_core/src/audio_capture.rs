@@ -7,6 +7,11 @@ extern "C" {
     fn audio_capture_read(buf: *mut i16, num_samples: i32) -> i32;
     fn audio_button_pressed() -> i32;
     fn audio_is_muted() -> i32;
+
+    // Recording lifecycle — driven by the LVGL task (hold timer +
+    // button release) and the audio capture task in C++.
+    fn audio_record_peek(samples_out: *mut i32) -> *const i16;
+    fn audio_record_release();
 }
 
 /// Returns true if the talk button (red circle) is held and mic is not muted.
@@ -49,5 +54,23 @@ pub fn read_chunk() -> Option<(Vec<f32>, f32)> {
     };
 
     Some((samples, rms))
+}
+
+/// If the C++ capture task has a completed recording ready, call `f` with
+/// a slice view of the shared buffer, then release it. Returns `Some(R)`
+/// if a recording was consumed, `None` otherwise. The slice is only valid
+/// within `f` — do not retain references past return.
+pub fn with_ready_recording<R>(f: impl FnOnce(&[i16]) -> R) -> Option<R> {
+    let mut n: i32 = 0;
+    let ptr = unsafe { audio_record_peek(&mut n as *mut i32) };
+    if ptr.is_null() || n <= 0 { return None; }
+    // SAFETY: C++ guarantees the pointer is valid for `n` i16s until the
+    // next audio_record_release() or audio_record_start(). We're the sole
+    // reader (single-threaded Rust node loop), and we release before
+    // returning so no one else can invalidate it mid-use.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
+    let result = f(slice);
+    unsafe { audio_record_release(); }
+    Some(result)
 }
 
