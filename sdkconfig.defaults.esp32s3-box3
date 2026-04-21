@@ -19,3 +19,9 @@ CONFIG_LV_COLOR_DEPTH_16=y
 
 # CPU frequency
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# Route primary console to USB-serial-JTAG — the BOX-3 has no physical
+# UART pinout, its only user-accessible interface is USB. Without this,
+# ESP_LOG output after boot goes to UART0 and is lost.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set
