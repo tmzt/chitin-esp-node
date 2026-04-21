@@ -36,9 +36,10 @@ IDF_PY     := python $$IDF_PATH/tools/idf.py
 .PHONY: all build merge flash flash-full monitor clean fullclean menuconfig size \
         set-target erase flash-monitor test-concentrator help
 
-# Single-image artifact name (bootloader + partition table + app combined,
+# Single-image artifact (bootloader + partition table + app combined,
 # flashed at offset 0x0). Per-BOARD so different devices don't overwrite.
-FULL_IMG := $(BUILD_DIR)/chitin-esp-node-$(BOARD)-full.bin
+# Absolute path because idf.py merge-bin cd's into build/ before running.
+FULL_IMG := $(abspath $(BUILD_DIR))/chitin-esp-node-$(BOARD)-full.bin
 
 ## Default: build the firmware image (incl. merged -full image)
 all: build
