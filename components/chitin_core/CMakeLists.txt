@@ -23,20 +23,23 @@ set(RUST_LIB "${RUST_LIB_DIR}/libchitin_core.a")
 # idf.sh activated in this shell — esp-idf-sys uses its own vendored v5.4
 # in .embuild, and any leaked v6.0 var (notably IDF_PYTHON_ENV_PATH) makes
 # the v5.4 python dep check inspect the wrong venv and fail.
-add_custom_command(
-    OUTPUT ${RUST_LIB}
+#
+# Always run cargo — cargo has its own incremental build and is fast when
+# nothing changed. Using add_custom_target with BYPRODUCTS instead of the
+# output-driven add_custom_command pattern: the latter only re-ran when
+# the .a file was missing and silently skipped every Rust source change.
+add_custom_target(chitin_core_rust ALL
     COMMAND ${CMAKE_COMMAND} -E env
             --unset=IDF_PATH --unset=ESP_IDF_VERSION --unset=VIRTUAL_ENV
             --unset=IDF_PYTHON_ENV_PATH --unset=IDF_TOOLS_PATH
             --unset=IDF_COMPONENT_LOCAL_STORAGE_URL --unset=ESP_ROM_ELF_DIR
             --unset=OPENOCD_SCRIPTS
             cargo +esp build --release --target ${RUST_TARGET} -Zbuild-std=std,panic_abort
+    BYPRODUCTS ${RUST_LIB}
     WORKING_DIRECTORY ${RUST_BUILD_DIR}
     COMMENT "Building chitin_core Rust library"
     VERBATIM
 )
-
-add_custom_target(chitin_core_rust ALL DEPENDS ${RUST_LIB})
 
 # Link the Rust static library into this ESP-IDF component.
 # Use --whole-archive to ensure binstart's app_main is included,
