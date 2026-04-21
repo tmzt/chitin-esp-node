@@ -101,6 +101,10 @@ void ui_init(void)
     lv_obj_t *scr = lv_scr_act();
     lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
     lv_obj_set_style_pad_all(scr, 4, 0);
+    // Prevent the screen from swallowing touch holds as scroll gestures —
+    // otherwise any tiny finger drift on btn_talk gets re-interpreted as a
+    // vertical scroll and the button press is cancelled / released early.
+    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
     // ── Status line (top, ~18px) ───────────────────────────────────────
     lbl_status = lv_label_create(scr);
@@ -155,7 +159,9 @@ void ui_init(void)
     lv_obj_set_style_radius(btn_talk, 10, 0);
     lv_obj_set_style_pad_all(btn_talk, 0, 0);
     lv_obj_clear_flag(btn_talk, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(btn_talk, LV_OBJ_FLAG_SCROLL_CHAIN); // don't bubble scroll events to parents
     lv_obj_add_flag(btn_talk, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(btn_talk, LV_OBJ_FLAG_PRESS_LOCK);     // keep "pressed" through small drifts
     lv_obj_add_event_cb(btn_talk, talk_btn_event_cb, LV_EVENT_ALL, nullptr);
 
     lbl_talk = lv_label_create(btn_talk);
@@ -360,6 +366,10 @@ void ui_set_listening(int state)
 
 int ui_talk_pressed(void)
 {
+    // Authoritative: query the button's current LVGL state rather than an
+    // event-edge shadow that can miss a brief RELEASED/PRESSED blip caused
+    // by touch-controller drift.
+    if (btn_talk && lv_obj_has_state(btn_talk, LV_STATE_PRESSED)) return 1;
     return touch_talk_state;
 }
 
