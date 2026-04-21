@@ -235,12 +235,14 @@ fn dispatch_frame(frame: &Frame, state: &mut NodeState, ui: &UiHandle) {
                 state.node_id = node_id;
                 ui.log(&format!("Node #{}", node_id));
             }
+            #[cfg(feature = "audio")]
             Ok(NodeMsg::ServiceResolved { service: _, node_id, endpoint }) => {
                 state.asr_node = Some(node_id);
                 state.asr_endpoint = Some(endpoint);
                 ui.log(&format!("ASR → node {}", node_id));
                 ui.set_connection_status("Connected | ASR");
             }
+            #[cfg(feature = "audio")]
             Ok(NodeMsg::ServiceNotFound { .. }) => {
                 ui.log("No ASR service");
                 state.asr_resolved = false; // retry later
