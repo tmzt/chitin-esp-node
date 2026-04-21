@@ -19,9 +19,8 @@ static lv_obj_t *btn_talk = nullptr;      // touch talk button (bottom third)
 static lv_obj_t *lbl_talk = nullptr;      // label inside button
 static lv_obj_t *bar_rms = nullptr;       // RMS level bar
 static lv_obj_t *lbl_rms = nullptr;       // RMS numeric
-static lv_obj_t *lbl_asr = nullptr;       // SVC_FEEDBACK AsrResult (transcript)
-static lv_obj_t *lbl_infer = nullptr;     // SVC_FEEDBACK InferResult (thinker reply)
-static lv_obj_t *lbl_result = nullptr;    // thinker result (large middle area)
+static lv_obj_t *lbl_asr = nullptr;       // SVC_FEEDBACK AsrResult (transcript, wraps)
+static lv_obj_t *lbl_infer = nullptr;     // SVC_FEEDBACK InferResult (thinker reply, wraps)
 
 // Touch talk button state — polled by Rust via ui_talk_pressed()
 static volatile int touch_talk_state = 0;
@@ -99,32 +98,26 @@ void ui_init(void)
     lv_obj_set_style_text_color(lbl_rms, lv_color_make(0x60, 0x80, 0x60), 0);
     lv_obj_set_style_text_font(lbl_rms, &lv_font_montserrat_14, 0);
 
-    // ── Feedback lines (AsrResult + InferResult, below status/RMS row) ─────
+    // ── Feedback area: full open band between RMS row and TALK button ─
+    // y=36..170 is free (134 px). AsrResult (transcript) takes the top
+    // slice; InferResult (thinker reply) takes the rest. Both word-wrap.
     lbl_asr = lv_label_create(scr);
     lv_label_set_text(lbl_asr, "");
     lv_obj_align(lbl_asr, LV_ALIGN_TOP_LEFT, 0, 36);
     lv_obj_set_width(lbl_asr, 312);
-    lv_label_set_long_mode(lbl_asr, LV_LABEL_LONG_DOT);
+    lv_obj_set_height(lbl_asr, 44);  // ~2-3 lines of montserrat_14
+    lv_label_set_long_mode(lbl_asr, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_color(lbl_asr, lv_color_make(0x60, 0xD0, 0xE0), 0);
     lv_obj_set_style_text_font(lbl_asr, &lv_font_montserrat_14, 0);
 
     lbl_infer = lv_label_create(scr);
     lv_label_set_text(lbl_infer, "");
-    lv_obj_align(lbl_infer, LV_ALIGN_TOP_LEFT, 0, 56);
+    lv_obj_align(lbl_infer, LV_ALIGN_TOP_LEFT, 0, 84);
     lv_obj_set_width(lbl_infer, 312);
-    lv_label_set_long_mode(lbl_infer, LV_LABEL_LONG_DOT);
+    lv_obj_set_height(lbl_infer, 86);  // ~5 lines of montserrat_14
+    lv_label_set_long_mode(lbl_infer, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_color(lbl_infer, lv_color_white(), 0);
     lv_obj_set_style_text_font(lbl_infer, &lv_font_montserrat_14, 0);
-
-    // ── Result area (middle band, below feedback lines, above TALK) ────
-    lbl_result = lv_label_create(scr);
-    lv_label_set_text(lbl_result, "");
-    lv_obj_align(lbl_result, LV_ALIGN_TOP_LEFT, 0, 80);
-    lv_obj_set_width(lbl_result, 312);
-    lv_obj_set_height(lbl_result, 90);
-    lv_label_set_long_mode(lbl_result, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_color(lbl_result, lv_color_white(), 0);
-    lv_obj_set_style_text_font(lbl_result, &lv_font_montserrat_14, 0);
 
     // ── Talk button (bottom third, y=175..225 on 240px screen) ─────────
     btn_talk = lv_obj_create(scr);
@@ -179,11 +172,15 @@ void ui_set_connection_status(const char *status)
 
 // ── Voice UI ───────────────────────────────────────────────────────────
 
+// Legacy: the old asr_engine standalone sent {"type":"Result",…} for the
+// final text. With SVC_FEEDBACK the transcript/reply land on lbl_asr/
+// lbl_infer instead, and the on-screen result pane is gone. Kept as a
+// no-op shim so the FFI still links; transient voice-state strings
+// ("Listening…", "Processing…") are absorbed here too — the TALK button
+// color already communicates that state.
 void ui_set_result(const char *text)
 {
-    bsp_display_lock(0);
-    lv_label_set_text(lbl_result, text);
-    bsp_display_unlock();
+    (void)text;
 }
 
 // Truncate at a UTF-8 char boundary, not mid-multibyte.
@@ -219,10 +216,15 @@ static void truncate_utf8(char *dst, size_t dst_cap, const char *src, size_t max
     dst[written] = 0;
 }
 
+// Safety cap to keep runaway remote text out of LVGL. The labels have
+// fixed heights and word-wrap; anything past the visible ~5 lines is
+// clipped by LVGL anyway, but the cap bounds heap for the buf copy.
+#define UI_FEEDBACK_MAX_CHARS 512
+
 void ui_set_asr_text(const char *text)
 {
-    char buf[256];
-    truncate_utf8(buf, sizeof(buf), text ? text : "", 60);
+    char buf[UI_FEEDBACK_MAX_CHARS * 4 + 4];
+    truncate_utf8(buf, sizeof(buf), text ? text : "", UI_FEEDBACK_MAX_CHARS);
     bsp_display_lock(0);
     lv_label_set_text(lbl_asr, buf);
     bsp_display_unlock();
@@ -230,8 +232,8 @@ void ui_set_asr_text(const char *text)
 
 void ui_set_infer_text(const char *text)
 {
-    char buf[256];
-    truncate_utf8(buf, sizeof(buf), text ? text : "", 60);
+    char buf[UI_FEEDBACK_MAX_CHARS * 4 + 4];
+    truncate_utf8(buf, sizeof(buf), text ? text : "", UI_FEEDBACK_MAX_CHARS);
     bsp_display_lock(0);
     lv_label_set_text(lbl_infer, buf);
     bsp_display_unlock();
