@@ -1,10 +1,27 @@
 # chitin-esp-node Makefile
-# Wraps idf.py for ESP32-S3-BOX-3 firmware builds
+# Wraps idf.py. Device selection (BOARD) is independent of flashing (PORT/BAUD).
 
-# --- Configuration -----------------------------------------------------------
+# --- Device selection --------------------------------------------------------
+# BOARD selects the physical device; the chip target (esp32s3 / esp32) is
+# derived from it. Add new entries here + a matching sdkconfig.defaults.<BOARD>.
+BOARD ?= esp32s3-box3
+
+ifeq ($(BOARD),esp32s3-box3)
+  TARGET := esp32s3
+else ifeq ($(BOARD),wt01-nonplus)
+  TARGET := esp32
+else
+  $(error Unknown BOARD '$(BOARD)'. Known: esp32s3-box3, wt01-nonplus)
+endif
+
+# Per-device Kconfig defaults: shared file + device-specific file.
+# ESP-IDF reads this env var and chains the files.
+SDKCONFIG_DEFAULTS := sdkconfig.defaults;sdkconfig.defaults.$(BOARD)
+export SDKCONFIG_DEFAULTS
+
+# --- Flashing ----------------------------------------------------------------
 PORT         ?= $(firstword $(wildcard /dev/tty.usbmodem* /dev/ttyACM0 /dev/ttyUSB0))
 BAUD         ?= 460800
-TARGET       := esp32s3
 BUILD_DIR    := build
 MONITOR_BAUD ?= 115200
 
@@ -22,7 +39,7 @@ IDF_PY     := python $$IDF_PATH/tools/idf.py
 ## Default: build the firmware image
 all: build
 
-## Set the chip target to ESP32-S3 (run once after clone or fullclean)
+## Set the chip target for the current BOARD (run once after clone or fullclean)
 set-target:
 	$(IDF_EXPORT) $(IDF_PY) set-target $(TARGET)
 
@@ -33,7 +50,7 @@ set-target:
 build:
 	$(IDF_EXPORT) $(IDF_PY) build
 
-## Flash the firmware to the connected ESP32-S3-BOX-3
+## Flash the firmware to the connected device (PORT is independent of BOARD)
 flash:
 	$(IDF_EXPORT) $(IDF_PY) -p $(PORT) -b $(BAUD) flash
 
@@ -103,15 +120,19 @@ test-concentrator-latency:
 help:
 	@echo "chitin-esp-node build targets:"
 	@echo ""
-	@echo "  Setup (run once):"
-	@echo "    make set-target        Set chip target to ESP32-S3"
+	@echo "  Device selection (independent of PORT):"
+	@echo "    BOARD=esp32s3-box3     (default) ESP32-S3-BOX-3"
+	@echo "    BOARD=wt01-nonplus     WT01-SC01 v3.2 (ESP-WROOM-32)"
+	@echo ""
+	@echo "  Setup (run once per BOARD):"
+	@echo "    make BOARD=<name> set-target"
 	@echo ""
 	@echo "  Build & Flash:"
-	@echo "    make build             Build firmware image"
-	@echo "    make flash             Flash to device (PORT=$(PORT))"
-	@echo "    make flash-monitor     Flash + open serial monitor"
-	@echo "    make monitor           Open serial monitor only"
-	@echo "    make erase             Erase entire flash"
+	@echo "    make BOARD=<name> build        Build firmware image"
+	@echo "    make flash                     Flash to device (PORT=$(PORT))"
+	@echo "    make flash-monitor             Flash + open serial monitor"
+	@echo "    make monitor                   Open serial monitor only"
+	@echo "    make erase                     Erase entire flash"
 	@echo ""
 	@echo "  Inspection:"
 	@echo "    make size              Print firmware size summary"
@@ -132,5 +153,6 @@ help:
 	@echo "    make test-concentrator-latency  With 6s artificial latency"
 	@echo ""
 	@echo "  Variables:"
+	@echo "    BOARD=$(BOARD) (TARGET=$(TARGET))"
 	@echo "    PORT=$(PORT)"
 	@echo "    BAUD=$(BAUD)"
