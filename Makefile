@@ -37,7 +37,12 @@ IDF_PY     := python $$IDF_PATH/tools/idf.py
 # --- Primary Targets ---------------------------------------------------------
 
 .PHONY: all build merge flash flash-full monitor clean fullclean menuconfig size \
-        set-target erase flash-monitor test-concentrator help
+        set-target erase flash-monitor test-concentrator help FORCE
+
+# Apple's GNU Make 3.81 (on macOS) can short-circuit a .PHONY target when a
+# same-named directory exists (our `build/` dir matches the `build` target).
+# Adding FORCE — an always-out-of-date sentinel — as a prereq dodges that.
+FORCE:
 
 # Single-image artifact (bootloader + partition table + app combined,
 # flashed at offset 0x0). Per-BOARD so different devices don't overwrite.
@@ -48,7 +53,7 @@ FULL_IMG := $(abspath $(BUILD_DIR))/chitin-esp-node-$(BOARD)-full.bin
 all: build
 
 ## Set the chip target for the current BOARD (run once after clone or fullclean)
-set-target:
+set-target: FORCE
 	$(IDF_EXPORT) $(IDF_PY) set-target $(TARGET)
 
 ## Build the firmware image (ELF + per-partition binaries + merged -full image)
@@ -56,12 +61,12 @@ set-target:
 ##   Outputs: build/chitin-esp-node.bin, build/bootloader/bootloader.bin,
 ##            build/partition_table/partition-table.bin,
 ##            build/chitin-esp-node-$(BOARD)-full.bin (single image, flash at 0x0)
-build:
+build: FORCE
 	$(IDF_EXPORT) $(IDF_PY) build
 	$(IDF_EXPORT) $(IDF_PY) merge-bin -f raw -t 0x0 -o $(FULL_IMG)
 
 ## Only run the merge step (assumes `build` already ran)
-merge:
+merge: FORCE
 	$(IDF_EXPORT) $(IDF_PY) merge-bin -f raw -t 0x0 -o $(FULL_IMG)
 
 ## Flash the firmware to the connected device (PORT is independent of BOARD)

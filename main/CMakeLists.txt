@@ -1,7 +1,9 @@
 idf_component_register(
     SRCS "wifi_station.cpp" "display_ui.cpp" "audio_capture.cpp"
+         "sensor_state.cpp" "sensor_task.cpp"
     INCLUDE_DIRS "."
-    REQUIRES esp_wifi esp_event nvs_flash lwip esp_lcd esp_timer esp_driver_i2s chitin_core
+    REQUIRES esp_wifi esp_event nvs_flash lwip esp_lcd esp_timer esp_driver_i2s
+             esp_adc chitin_core
 )
 
 # Per-board compile defines derived from the $BOARD env var set by the

@@ -1,7 +1,10 @@
 #include "display_ui.h"
+#include "sensor_state.h"
+#include "sensor_task.h"
 
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <inttypes.h>
 #include "esp_log.h"
 
@@ -31,15 +34,38 @@ static volatile int touch_talk_state = 0;
 static char wifi_str[24] = "WiFi: --";
 static char conn_str[32] = "";
 
+static void format_battery(char *out, size_t out_sz)
+{
+    uint32_t flags = sensor_flags();
+    if (!(flags & SENSOR_FLAG_BATTERY_PRESENT)) { out[0] = 0; return; }
+    float pct = sensor_soc_pct();
+    const char *charge = (flags & SENSOR_FLAG_CHARGING) ? "+" : "";
+    if (!std::isnan(pct)) {
+        snprintf(out, out_sz, " | %.0f%%%s", (double)pct, charge);
+    } else {
+        out[0] = 0;
+    }
+}
+
 static void refresh_status()
 {
-    char buf[64];
+    char batt[16];
+    format_battery(batt, sizeof(batt));
+
+    char buf[96];
     if (conn_str[0]) {
-        snprintf(buf, sizeof(buf), "%s | %s", wifi_str, conn_str);
+        snprintf(buf, sizeof(buf), "%s | %s%s", wifi_str, conn_str, batt);
     } else {
-        snprintf(buf, sizeof(buf), "%s", wifi_str);
+        snprintf(buf, sizeof(buf), "%s%s", wifi_str, batt);
     }
     lv_label_set_text(lbl_status, buf);
+}
+
+// Called by an LVGL timer — refreshes the status line so battery SoC
+// drawn alongside WiFi / conn state updates without any external trigger.
+static void status_tick_cb(lv_timer_t *)
+{
+    refresh_status();
 }
 
 // ── Button event callback ──────────────────────────────────────────────
@@ -138,8 +164,15 @@ void ui_init(void)
     lv_obj_set_style_text_font(lbl_talk, &lv_font_montserrat_18, 0);
     lv_obj_set_style_text_color(lbl_talk, lv_color_white(), 0);
 
+    // 3-second refresh for the status line so battery SoC (if present)
+    // tracks the sensor task without external triggers.
+    lv_timer_create(status_tick_cb, 3000, nullptr);
+
     bsp_display_unlock();
     ESP_LOGI(TAG, "Voice UI ready (320x240)");
+
+    // Kick off background sensor polling (no-op on non-BOX-3 builds).
+    sensor_task_start();
 }
 
 // ── Status updates ─────────────────────────────────────────────────────
