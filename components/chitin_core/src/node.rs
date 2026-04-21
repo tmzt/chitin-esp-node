@@ -199,6 +199,9 @@ struct TalkMachine {
     recording: bool,
     buf: Vec<i16>,
     last_muted: bool,
+    /// Last whole-second mark we've surfaced during the hold window,
+    /// so we only re-log/redraw when the countdown digit changes.
+    last_hold_shown_s: u32,
 }
 
 #[cfg(feature = "audio")]
@@ -209,6 +212,7 @@ impl TalkMachine {
             recording: false,
             buf: Vec::with_capacity(MAX_REC_SAMPLES),
             last_muted: false,
+            last_hold_shown_s: 0,
         }
     }
 
@@ -236,12 +240,24 @@ impl TalkMachine {
             None if pressed => {
                 // Rising edge — start counting the hold.
                 self.press_start_ms = Some(now);
+                self.last_hold_shown_s = 0;
+                ui.log("talk: press");
+                ui.set_asr_text(&format!("hold {}s to record…", HOLD_RECORD_TRIGGER_MS / 1000));
                 TalkAction::None
             }
             Some(start) if pressed && !self.recording => {
                 // Still holding, not yet recording — check trigger threshold.
-                let held = now.wrapping_sub(start);
-                if held >= HOLD_RECORD_TRIGGER_MS {
+                let held_ms = now.wrapping_sub(start);
+                // Surface a countdown once per second so the hold is visible.
+                let held_s = held_ms / 1000;
+                if held_s != self.last_hold_shown_s {
+                    self.last_hold_shown_s = held_s;
+                    let remain = (HOLD_RECORD_TRIGGER_MS / 1000).saturating_sub(held_s);
+                    if remain > 0 {
+                        ui.set_asr_text(&format!("hold {}s…", remain));
+                    }
+                }
+                if held_ms >= HOLD_RECORD_TRIGGER_MS {
                     self.start_recording(ui);
                 }
                 TalkAction::None
@@ -254,11 +270,15 @@ impl TalkMachine {
             Some(_) if !pressed && self.recording => {
                 // Released while recording — finalize.
                 let samples = std::mem::take(&mut self.buf);
+                ui.log(&format!("talk: release ({} samples)", samples.len()));
+                ui.set_asr_text("sending…");
                 self.reset(ui);
                 TalkAction::Finished(samples)
             }
             Some(_) if !pressed && !self.recording => {
                 // Released before hitting threshold — nothing to send.
+                ui.log("talk: released before trigger");
+                ui.set_asr_text("");
                 self.reset(ui);
                 TalkAction::None
             }
@@ -271,6 +291,7 @@ impl TalkMachine {
         self.buf.clear();
         ui.set_mic_state(crate::ffi::MicState::Listening);
         ui.log(&format!("hold {}s → recording", HOLD_RECORD_TRIGGER_MS / 1000));
+        ui.set_asr_text("recording…");
     }
 
     fn capture_chunk(&mut self, ui: &UiHandle) {
