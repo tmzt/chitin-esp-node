@@ -13,8 +13,9 @@ void ui_log(const char *line);
 
 // Voice UI
 void ui_set_result(const char *text);
-void ui_set_rms(float rms);
+void ui_set_rms(float rms, float elapsed_s);
 void ui_set_listening(int active);
+int  ui_talk_pressed(void);
 
 // Legacy (kept for ping_pong compat, maps to ui_log)
 void ui_update_rtt(uint32_t rtt_ms, uint32_t avg_ms, uint32_t seq);

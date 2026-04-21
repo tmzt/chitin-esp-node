@@ -6,11 +6,15 @@ use network_transport::{
 use crate::ffi::UiHandle;
 use crate::yamux_stream::YamuxStream;
 
-/// Node state tracked across the message loop.
+// Static JSON strings — no allocation
+const PING_JSON: &str = r#"{"type":"Ping"}"#;
+const RESOLVE_ASR_JSON: &str = r#"{"type":"ResolveService","service":10}"#;
+
 struct NodeState {
     node_id: u8,
     asr_node: Option<u8>,
     asr_endpoint: Option<u16>,
+    asr_resolved: bool,
     ping_seq: u32,
     ping_interval_ms: u32,
 }
@@ -24,13 +28,14 @@ pub fn run(host: &str, port: u16, ping_interval_ms: u32, ui: &UiHandle) -> ! {
 
         if let Err(e) = try_session(host, port, ping_interval_ms, ui) {
             ui.log(&format!("{}", e));
+        } else {
+            backoff_ms = 1000; // reset on clean disconnect
         }
 
         let wait_s = backoff_ms / 1000;
         ui.set_connection_status(&format!("Retry {}s", wait_s));
 
         unsafe {
-            esp_idf_sys::esp_task_wdt_reset();
             let ticks = backoff_ms / (1000 / esp_idf_sys::configTICK_RATE_HZ as u32);
             esp_idf_sys::vTaskDelay(ticks);
         }
@@ -44,134 +49,160 @@ fn try_session(host: &str, port: u16, ping_interval_ms: u32, ui: &UiHandle) -> R
         .map_err(|e| format!("TCP: {e}"))?;
     ui.set_connection_status("Connected");
 
-    let (_session, mut stream) = crate::yamux_session::YamuxSession::new(conn)
+    let (_session, mut stream, conn_state) = crate::yamux_session::YamuxSession::new(conn)
         .map_err(|e| format!("Yamux: {e}"))?;
 
-    // Register with concentrator
-    let reg = serde_json::json!({
-        "type": "Register",
-        "label": "esp-box-3",
-        "roles": 0u64,
-        "entries": []
-    }).to_string();
+    // Register — static string, no allocation
+    let reg = r#"{"type":"Register","label":"esp-box-3","roles":0,"entries":[]}"#;
     stream.send_frame(&Frame::jsonl(
         endpoint(0, SVC_NODE),
         endpoint(NODE_CONC, SVC_NODE),
-        &reg,
+        reg,
     )).map_err(|e| format!("Reg: {e}"))?;
     ui.log("Registered");
 
-    // Main message loop on stream 0
     let mut state = NodeState {
         node_id: 0,
         asr_node: None,
         asr_endpoint: None,
+        asr_resolved: false,
         ping_seq: 0,
         ping_interval_ms,
     };
 
-    message_loop(&mut stream, &mut state, ui)
+    message_loop(&mut stream, &mut state, &conn_state, ui)
 }
 
-/// Single dispatch loop for all SVC_NODE messages.
-/// Handles: NodeAssigned, ServiceResolved, Pong, NodeList, etc.
-/// Also sends periodic pings and manages ASR resolve + voice capture.
-fn message_loop(stream: &mut YamuxStream, state: &mut NodeState, ui: &UiHandle) -> Result<(), String> {
+fn message_loop(
+    stream: &mut YamuxStream,
+    state: &mut NodeState,
+    conn_state: &crate::yamux_session::SharedConnState,
+    ui: &UiHandle,
+) -> Result<(), String> {
+    use crate::yamux_session::ConnState;
     let mut last_ping_ms: u32 = 0;
-    let mut asr_resolved = false;
     let mut voice_active = false;
 
+    // Pre-allocate audio capture buffer (reused each recording)
+    const MAX_SAMPLES: usize = 80000; // 5 seconds
+    let mut i16_buf = vec![0i16; MAX_SAMPLES];
+    let mut i16_len: usize = 0;
+
     loop {
-        unsafe { esp_idf_sys::esp_task_wdt_reset(); }
+        // Check if poller detected connection death
+        if ConnState::from_u32(conn_state.load(std::sync::atomic::Ordering::SeqCst)) != ConnState::Active {
+            ui.set_connection_status("Disconnected");
+            return Err("connection lost".into());
+        }
 
         let now = now_ms();
 
-        // Send periodic ping
+        // Periodic ping — static JSON, no alloc
         if state.node_id != 0 && now.wrapping_sub(last_ping_ms) >= state.ping_interval_ms {
             state.ping_seq += 1;
-            let ping_json = serde_json::to_string(&NodeMsg::Ping)
-                .unwrap_or_else(|_| r#"{"type":"Ping"}"#.to_string());
             let _ = stream.send_frame(&Frame::jsonl(
                 endpoint(state.node_id, SVC_NODE),
                 endpoint(NODE_CONC, SVC_NODE),
-                &ping_json,
+                PING_JSON,
             ));
             last_ping_ms = now;
         }
 
-        // Request ASR resolve once we have a node_id
-        if state.node_id != 0 && !asr_resolved {
-            let req = serde_json::json!({
-                "type": "ResolveService",
-                "service": SVC_ASR,
-            }).to_string();
+        // Resolve ASR — retry if not yet resolved
+        if state.node_id != 0 && !state.asr_resolved {
             let _ = stream.send_frame(&Frame::jsonl(
                 endpoint(state.node_id, SVC_NODE),
                 endpoint(NODE_CONC, SVC_NODE),
-                &req,
+                RESOLVE_ASR_JSON,
             ));
-            asr_resolved = true;
+            state.asr_resolved = true;
         }
 
-        // Push-to-talk: red button held → capture audio → send on release
-        if let (Some(_asr_node), Some(asr_ep)) = (state.asr_node, state.asr_endpoint) {
-            if !voice_active {
-                voice_active = true;
-                ui.log("Voice ready — hold red button to talk");
-            }
+        // Mute state (always check)
+        if crate::audio_capture::is_muted() {
+            ui.set_mic_state(crate::ffi::MicState::Muted);
+        }
 
-            // Update mic state display
-            if crate::audio_capture::is_muted() {
-                ui.set_mic_state(crate::ffi::MicState::Muted);
-            }
+        // Push-to-talk (visual feedback always, send only if ASR resolved)
+        let talk = crate::audio_capture::button_pressed() || ui.talk_pressed();
+        if talk && !crate::audio_capture::is_muted() {
+            ui.set_mic_state(crate::ffi::MicState::Listening);
+            ui.set_result("Listening...");
 
-            if crate::audio_capture::button_pressed() {
-                ui.set_mic_state(crate::ffi::MicState::Listening);
-                ui.set_result("Listening...");
-
-                // Capture while button is held
-                let mut utterance: Vec<f32> = Vec::new();
-                while crate::audio_capture::button_pressed() {
-                    if let Some((chunk, rms)) = crate::audio_capture::read_chunk() {
-                        ui.set_rms(rms);
-                        utterance.extend_from_slice(&chunk);
-                    }
-                    unsafe { esp_idf_sys::esp_task_wdt_reset(); }
+            // Capture into pre-allocated buffer
+            i16_len = 0;
+            let mut chunk = [0i16; 320];
+            let still_held = || crate::audio_capture::button_pressed() || ui.talk_pressed();
+            while still_held() && i16_len + 320 <= MAX_SAMPLES {
+                if crate::audio_capture::read_raw(&mut chunk) {
+                    i16_buf[i16_len..i16_len + 320].copy_from_slice(&chunk);
+                    i16_len += 320;
+                    let rms = (chunk.iter().map(|&s| {
+                        let f = s as f32 / 32768.0;
+                        f * f
+                    }).sum::<f32>() / 320.0).sqrt();
+                    let elapsed = i16_len as f32 / 16000.0;
+                    ui.set_rms(rms, elapsed);
                 }
+                unsafe { esp_idf_sys::vTaskDelay(1); }
+            }
 
-                ui.set_mic_state(crate::ffi::MicState::Idle);
-                ui.set_rms(0.0);
+            ui.set_mic_state(crate::ffi::MicState::Idle);
+            ui.set_rms(0.0, 0.0);
 
-                let duration = utterance.len() as f32 / 16000.0;
-                if duration > 0.3 {
+            let duration = i16_len as f32 / 16000.0;
+            if duration > 0.3 {
+                if let (Some(_asr_node), Some(asr_ep)) = (state.asr_node, state.asr_endpoint) {
+                    if !voice_active {
+                        voice_active = true;
+                        ui.log("Voice ready");
+                    }
                     ui.set_result("Processing...");
-                    ui.log(&format!("{:.1}s audio", duration));
+                    ui.log(&format!("{:.1}s {} samples", duration, i16_len));
 
-                    // Build and send PCMf frame
-                    let payload = audio_frame_payload(16000, &utterance);
+                    let samples: Vec<f32> = i16_buf[..i16_len]
+                        .iter()
+                        .map(|&s| s as f32 / 32768.0)
+                        .collect();
+                    ui.log(&format!("f32 conv ok ({})", samples.len()));
+
+                    let payload = audio_frame_payload(16000, &samples);
+                    let payload_len = payload.len();
+                    drop(samples);
+                    ui.log(&format!("PCMf {} bytes", payload_len));
+
                     let from_ep = endpoint(state.node_id, SVC_ASR);
                     let frame = Frame::raw(from_ep, asr_ep, payload);
-                    if let Err(e) = stream.send_frame(&frame) {
-                        ui.log(&format!("Send: {e}"));
-                        ui.set_result("");
+                    ui.log(&format!("Frame → ep {:#06x}", asr_ep));
+
+                    match stream.send_frame(&frame) {
+                        Ok(()) => ui.log("Sent ok, waiting..."),
+                        Err(e) => {
+                            ui.log(&format!("Send err: {e}"));
+                            ui.set_result("");
+                        }
                     }
-                    // Response will arrive in the dispatch loop
                 } else {
-                    ui.set_result("");
+                    ui.set_result("No ASR service");
+                    ui.log("Record ok, no ASR");
+                    // Retry resolve
+                    state.asr_resolved = false;
                 }
+            } else {
+                ui.log("Too short");
+                ui.set_result("");
             }
         }
 
-        // Receive next frame (non-blocking — may return timeout/wouldblock)
+        // Receive — may return WouldBlock (non-blocking)
         match stream.recv_frame() {
             Ok(frame) => {
-                dispatch_frame(&frame, stream, state, ui);
+                dispatch_frame(&frame, state, ui);
             }
             Err(crate::yamux_stream::StreamError::IoError(ref e))
                 if e.kind() == std::io::ErrorKind::TimedOut
                     || e.kind() == std::io::ErrorKind::WouldBlock =>
             {
-                // No data — continue loop (non-blocking)
                 continue;
             }
             Err(e) => {
@@ -181,9 +212,7 @@ fn message_loop(stream: &mut YamuxStream, state: &mut NodeState, ui: &UiHandle) 
     }
 }
 
-/// Dispatch a received frame by type.
-fn dispatch_frame(frame: &Frame, stream: &mut YamuxStream, state: &mut NodeState, ui: &UiHandle) {
-    // JSONL frames on SVC_NODE
+fn dispatch_frame(frame: &Frame, state: &mut NodeState, ui: &UiHandle) {
     if frame.format() == 0 {
         let payload = std::str::from_utf8(&frame.payload).unwrap_or("");
         match serde_json::from_str::<NodeMsg>(payload) {
@@ -191,37 +220,29 @@ fn dispatch_frame(frame: &Frame, stream: &mut YamuxStream, state: &mut NodeState
                 state.node_id = node_id;
                 ui.log(&format!("Node #{}", node_id));
             }
-            Ok(NodeMsg::ServiceResolved { service, node_id, endpoint }) => {
-                if service == SVC_ASR {
-                    state.asr_node = Some(node_id);
-                    state.asr_endpoint = Some(endpoint);
-                    ui.log(&format!("ASR → node {} ep {:#06x}", node_id, endpoint));
-                }
+            Ok(NodeMsg::ServiceResolved { service: _, node_id, endpoint }) => {
+                state.asr_node = Some(node_id);
+                state.asr_endpoint = Some(endpoint);
+                ui.log(&format!("ASR → node {}", node_id));
+                ui.set_connection_status("Connected | ASR");
             }
-            Ok(NodeMsg::ServiceNotFound { service }) => {
-                if service == SVC_ASR {
-                    ui.log("No ASR service");
-                }
+            Ok(NodeMsg::ServiceNotFound { .. }) => {
+                ui.log("No ASR service");
+                state.asr_resolved = false; // retry later
             }
-            Ok(NodeMsg::Pong) => {
-                // Silent — no UI spam
-            }
-            Ok(NodeMsg::NodeList { .. }) => {
-                // Received peer list — could update local cache
-            }
-            Ok(msg) => {
-                log::debug!("[node] unhandled: {:?}", msg);
-            }
+            Ok(NodeMsg::Pong) | Ok(NodeMsg::NodeList { .. }) => {}
+            Ok(_) => {}
             Err(_) => {
-                // Try parsing as ASR response
+                // Try as ASR response
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) {
-                    let msg_type = json["type"].as_str().unwrap_or("");
-                    if msg_type == "Result" {
-                        let text = json["text"].as_str().unwrap_or("");
-                        ui.set_result(text);
-                    } else if msg_type == "Error" {
-                        let text = json["text"].as_str().unwrap_or("");
-                        ui.log(&format!("ASR err: {}", text));
+                    match json["type"].as_str() {
+                        Some("Result") => {
+                            ui.set_result(json["text"].as_str().unwrap_or(""));
+                        }
+                        Some("Error") => {
+                            ui.log(&format!("ASR: {}", json["text"].as_str().unwrap_or("?")));
+                        }
+                        _ => {}
                     }
                 }
             }

@@ -2,15 +2,17 @@
 # Wraps idf.py for ESP32-S3-BOX-3 firmware builds
 
 # --- Configuration -----------------------------------------------------------
-IDF_PATH     ?= $(HOME)/esp/esp-idf
 PORT         ?= $(firstword $(wildcard /dev/tty.usbmodem* /dev/ttyACM0 /dev/ttyUSB0))
 BAUD         ?= 460800
 TARGET       := esp32s3
 BUILD_DIR    := build
 MONITOR_BAUD ?= 115200
 
-# Source ESP-IDF environment if not already active
-IDF_EXPORT := . $(IDF_PATH)/export.sh 2>/dev/null;
+# Source ESP-IDF environment via idf.sh (sets IDF_PATH, PATH, venv)
+# idf.sh defines idf.py as an alias (not expanded in non-interactive make shells),
+# so we call it via python after sourcing.
+IDF_EXPORT := . $(CURDIR)/idf.sh;
+IDF_PY     := python $$IDF_PATH/tools/idf.py
 
 # --- Primary Targets ---------------------------------------------------------
 
@@ -22,54 +24,54 @@ all: build
 
 ## Set the chip target to ESP32-S3 (run once after clone or fullclean)
 set-target:
-	$(IDF_EXPORT) idf.py set-target $(TARGET)
+	$(IDF_EXPORT) $(IDF_PY) set-target $(TARGET)
 
 ## Build the firmware image (ELF + flashable binaries)
 ##   Triggers: CMake configure -> cbindgen -> cargo build -> C++ compile -> link -> bin
 ##   Outputs: build/chitin-esp-node.bin, build/bootloader/bootloader.bin,
 ##            build/partition_table/partition-table.bin
 build:
-	$(IDF_EXPORT) idf.py build
+	$(IDF_EXPORT) $(IDF_PY) build
 
 ## Flash the firmware to the connected ESP32-S3-BOX-3
 flash:
-	$(IDF_EXPORT) idf.py -p $(PORT) -b $(BAUD) flash
+	$(IDF_EXPORT) $(IDF_PY) -p $(PORT) -b $(BAUD) flash
 
 ## Open the serial monitor (Ctrl-] to exit)
 monitor:
-	$(IDF_EXPORT) idf.py -p $(PORT) -b $(MONITOR_BAUD) monitor
+	$(IDF_EXPORT) $(IDF_PY) -p $(PORT) -b $(MONITOR_BAUD) monitor
 
 ## Flash and immediately open the serial monitor
 flash-monitor:
-	$(IDF_EXPORT) idf.py -p $(PORT) -b $(BAUD) flash monitor
+	$(IDF_EXPORT) $(IDF_PY) -p $(PORT) -b $(BAUD) flash monitor
 
 ## Erase entire flash (use before first flash or to reset NVS)
 erase:
-	$(IDF_EXPORT) idf.py -p $(PORT) erase-flash
+	$(IDF_EXPORT) $(IDF_PY) -p $(PORT) erase-flash
 
 # --- Build Variants -----------------------------------------------------------
 
 ## Clean build artifacts (keeps sdkconfig)
 clean:
-	$(IDF_EXPORT) idf.py clean
+	$(IDF_EXPORT) $(IDF_PY) clean
 
 ## Full clean: remove build dir, sdkconfig, and managed_components
 ##   Requires re-running `make set-target` afterwards
 fullclean:
-	$(IDF_EXPORT) idf.py fullclean
+	$(IDF_EXPORT) $(IDF_PY) fullclean
 	rm -rf managed_components
 
 ## Open interactive Kconfig menu (WiFi creds, log level, etc.)
 menuconfig:
-	$(IDF_EXPORT) idf.py menuconfig
+	$(IDF_EXPORT) $(IDF_PY) menuconfig
 
 ## Print firmware size breakdown (text, data, bss per component)
 size:
-	$(IDF_EXPORT) idf.py size
+	$(IDF_EXPORT) $(IDF_PY) size
 
 ## Print detailed size info per component
 size-components:
-	$(IDF_EXPORT) idf.py size-components
+	$(IDF_EXPORT) $(IDF_PY) size-components
 
 # --- Rust / cbindgen ----------------------------------------------------------
 
@@ -132,4 +134,3 @@ help:
 	@echo "  Variables:"
 	@echo "    PORT=$(PORT)"
 	@echo "    BAUD=$(BAUD)"
-	@echo "    IDF_PATH=$(IDF_PATH)"

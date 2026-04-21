@@ -27,6 +27,12 @@ pub fn init() -> bool {
     unsafe { audio_capture_init() == 0 }
 }
 
+/// Read raw i16 samples into a pre-allocated buffer. Returns true on success.
+pub fn read_raw(buf: &mut [i16]) -> bool {
+    let n = unsafe { audio_capture_read(buf.as_mut_ptr(), buf.len() as i32) };
+    n > 0
+}
+
 /// Read one chunk (20ms) of audio. Returns f32 samples and RMS.
 pub fn read_chunk() -> Option<(Vec<f32>, f32)> {
     let mut i16_buf = [0i16; CHUNK_SAMPLES];

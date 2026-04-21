@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -29,14 +29,35 @@ impl std::error::Error for YamuxError {}
 
 const POLLER_STACK_SIZE: u32 = 8192;
 
+/// Connection lifecycle state, shared via AtomicU32 between poller and main loop.
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConnState {
+    Active = 0,
+    Dead = 1,
+    Shutdown = 2,
+}
+
+impl ConnState {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Active,
+            1 => Self::Dead,
+            _ => Self::Shutdown,
+        }
+    }
+}
+
+/// Shared connection state — polled by main loop, set by poller or drop.
+pub type SharedConnState = Arc<AtomicU32>;
+
 /// Yamux session with background poller task.
-/// TcpConnection implements AsyncRead/AsyncWrite directly (non-blocking lwIP).
 pub struct YamuxSession {
-    shutdown: Arc<AtomicBool>,
+    state: SharedConnState,
 }
 
 impl YamuxSession {
-    pub fn new(tcp: TcpConnection) -> Result<(Self, YamuxStream), YamuxError> {
+    pub fn new(tcp: TcpConnection) -> Result<(Self, YamuxStream, SharedConnState), YamuxError> {
         let config = Config::default();
         let mut connection = Connection::new(tcp, config, Mode::Client);
 
@@ -45,11 +66,11 @@ impl YamuxSession {
             futures::future::poll_fn(|cx| connection.poll_new_outbound(cx))
         ).map_err(|e| YamuxError::StreamOpenFailed(e.to_string()))?;
 
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_clone = shutdown.clone();
+        let state = Arc::new(AtomicU32::new(ConnState::Active as u32));
+        let state_clone = state.clone();
 
         // Spawn poller on core 1
-        let task_data = Box::new(PollerData { connection, shutdown: shutdown_clone });
+        let task_data = Box::new(PollerData { connection, state: state_clone });
         let data_ptr = Box::into_raw(task_data) as *mut std::ffi::c_void;
         let mut task_handle: esp_idf_sys::TaskHandle_t = std::ptr::null_mut();
 
@@ -70,50 +91,63 @@ impl YamuxSession {
             return Err(YamuxError::PollerSpawnFailed);
         }
 
-        Ok((YamuxSession { shutdown }, YamuxStream::new(stream)))
+        let state_ret = state.clone();
+        Ok((YamuxSession { state }, YamuxStream::new(stream), state_ret))
     }
 }
 
 impl Drop for YamuxSession {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.state.store(ConnState::Shutdown as u32, Ordering::SeqCst);
     }
 }
 
 struct PollerData {
     connection: Connection<TcpConnection>,
-    shutdown: Arc<AtomicBool>,
+    state: SharedConnState,
 }
 
 unsafe impl Send for PollerData {}
 
 extern "C" fn poller_entry(pv: *mut std::ffi::c_void) {
     let data = unsafe { Box::from_raw(pv as *mut PollerData) };
-    poller_run(data.connection, data.shutdown);
+    poller_run(data.connection, data.state);
     unsafe { esp_idf_sys::vTaskDelete(std::ptr::null_mut()); }
 }
 
-fn poller_run(mut conn: Connection<TcpConnection>, shutdown: Arc<AtomicBool>) {
+fn poller_run(mut conn: Connection<TcpConnection>, state: SharedConnState) {
     log::info!("[yamux] poller started");
-    while !shutdown.load(Ordering::SeqCst) {
-        let result = futures::executor::block_on(
-            futures::future::poll_fn(|cx| {
-                match conn.poll_next_inbound(cx) {
-                    Poll::Ready(Some(Ok(_))) => Poll::Ready(Some(Ok(()))),
-                    Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
-                    Poll::Ready(None) => Poll::Ready(None),
-                    Poll::Pending => {
-                        // Yield to FreeRTOS so other tasks run
-                        // The waker was already triggered by poll_read returning Pending
-                        Poll::Pending
-                    }
-                }
-            })
-        );
-        match result {
-            Some(Ok(())) => {}
-            Some(Err(e)) => { log::error!("[yamux] {e}"); break; }
-            None => { log::info!("[yamux] closed"); break; }
+
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+    fn noop(_: *const ()) {}
+    fn noop_clone(p: *const ()) -> RawWaker { RawWaker::new(p, &VTABLE) }
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(noop_clone, noop, noop, noop);
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    loop {
+        let s = ConnState::from_u32(state.load(Ordering::SeqCst));
+        if s != ConnState::Active {
+            break;
+        }
+
+        match conn.poll_next_inbound(&mut cx) {
+            Poll::Ready(Some(Ok(_))) => {
+                log::warn!("[yamux] unexpected inbound stream");
+            }
+            Poll::Ready(Some(Err(e))) => {
+                log::error!("[yamux] connection error: {e}");
+                state.store(ConnState::Dead as u32, Ordering::SeqCst);
+                break;
+            }
+            Poll::Ready(None) => {
+                log::info!("[yamux] connection closed");
+                state.store(ConnState::Dead as u32, Ordering::SeqCst);
+                break;
+            }
+            Poll::Pending => {
+                unsafe { esp_idf_sys::vTaskDelay(1); }
+            }
         }
     }
     log::info!("[yamux] poller exit");

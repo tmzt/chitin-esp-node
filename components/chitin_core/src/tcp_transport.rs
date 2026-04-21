@@ -172,8 +172,8 @@ impl AsyncRead for TcpConnection {
             } else {
                 let e = Self::errno();
                 if Self::is_wouldblock(e) {
-                    // No data yet — wake after a short delay
-                    // (lwIP doesn't support epoll/wakers, so we poll)
+                    // Yield to FreeRTOS before retrying
+                    unsafe { esp_idf_sys::vTaskDelay(1); }
                     cx.waker().wake_by_ref();
                     Poll::Pending
                 } else {
@@ -197,6 +197,7 @@ impl AsyncWrite for TcpConnection {
             } else {
                 let e = Self::errno();
                 if Self::is_wouldblock(e) {
+                    unsafe { esp_idf_sys::vTaskDelay(1); }
                     cx.waker().wake_by_ref();
                     Poll::Pending
                 } else {

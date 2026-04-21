@@ -31,8 +31,10 @@ add_custom_target(chitin_core_rust ALL DEPENDS ${RUST_LIB})
 add_dependencies(${COMPONENT_LIB} chitin_core_rust)
 
 # Link Rust lib with --whole-archive (app_main lives here).
-# Also re-link main component to resolve Rust→C++ cross-references.
+# Rust→C++ cross-references need --start-group to resolve circular deps.
 target_link_libraries(${COMPONENT_LIB} INTERFACE
+    -Wl,--start-group
     -Wl,--whole-archive ${RUST_LIB} -Wl,--no-whole-archive
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../build/esp-idf/main/libmain.a
+    $<TARGET_FILE:__idf_main>
+    -Wl,--end-group
 )

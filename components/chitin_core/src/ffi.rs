@@ -8,8 +8,9 @@ extern "C" {
     pub fn ui_update_rtt(rtt_ms: u32, avg_ms: u32, seq: u32);
     pub fn ui_log(line: *const c_char);
     pub fn ui_set_result(text: *const c_char);
-    pub fn ui_set_rms(rms: f32);
+    pub fn ui_set_rms(rms: f32, elapsed_s: f32);
     pub fn ui_set_listening(active: i32);
+    pub fn ui_talk_pressed() -> i32;
     pub fn wifi_station_init();
 }
 
@@ -47,12 +48,16 @@ impl UiHandle {
         unsafe { ui_set_result(cstr.as_ptr()); }
     }
 
-    pub fn set_rms(&self, rms: f32) {
-        unsafe { ui_set_rms(rms); }
+    pub fn set_rms(&self, rms: f32, elapsed_s: f32) {
+        unsafe { ui_set_rms(rms, elapsed_s); }
     }
 
     pub fn set_mic_state(&self, state: MicState) {
         unsafe { ui_set_listening(state as i32); }
+    }
+
+    pub fn talk_pressed(&self) -> bool {
+        unsafe { ui_talk_pressed() != 0 }
     }
 }
 
