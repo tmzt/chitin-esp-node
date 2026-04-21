@@ -42,12 +42,26 @@ impl From<TcpError> for io::Error {
 
 /// Non-blocking TCP connection over lwIP.
 /// Implements `AsyncRead` + `AsyncWrite` for yamux.
+///
+/// `idle_start_ms` is set on the first EAGAIN of a read-stall and reset on
+/// each successful byte. If it exceeds `POLL_IDLE_TIMEOUT_MS` we return
+/// `ErrorKind::WouldBlock` so the outer loop (which drives the push-to-talk
+/// poll) can iterate instead of spinning forever in `block_on(read_exact)`.
 pub struct TcpConnection {
     fd: i32,
+    idle_start_ms: std::cell::Cell<u32>,
 }
 
-// lwIP socket fd is thread-safe
+/// Max wall-clock the reader sleeps inside a single recv before yielding
+/// WouldBlock. Balances: long enough that a full yamux frame usually
+/// arrives atomically (avoids mid-frame truncation), short enough that the
+/// Rust poll loop picks up button presses quickly.
+const POLL_IDLE_TIMEOUT_MS: u32 = 100;
+
+// lwIP socket fd is thread-safe; Cell<u32> is !Sync but we never share refs
+// across tasks (the connection is owned by the single node loop).
 unsafe impl Send for TcpConnection {}
+unsafe impl Sync for TcpConnection {}
 impl Unpin for TcpConnection {}
 
 impl TcpConnection {
@@ -87,7 +101,7 @@ impl TcpConnection {
                 return Err(TcpError::Connect(e));
             }
 
-            let conn = TcpConnection { fd };
+            let conn = TcpConnection { fd, idle_start_ms: std::cell::Cell::new(0) };
             conn.set_keepalive();
             conn.set_nodelay();
             conn.set_nonblocking();
@@ -166,14 +180,26 @@ impl AsyncRead for TcpConnection {
                 self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0,
             );
             if ret > 0 {
+                self.idle_start_ms.set(0); // data arrived — clear the idle window
                 Poll::Ready(Ok(ret as usize))
             } else if ret == 0 {
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, "closed")))
             } else {
                 let e = Self::errno();
                 if Self::is_wouldblock(e) {
-                    // Yield to FreeRTOS before retrying
-                    unsafe { esp_idf_sys::vTaskDelay(1); }
+                    let now_ms = (esp_idf_sys::esp_timer_get_time() / 1000) as u32;
+                    let start = self.idle_start_ms.get();
+                    if start == 0 {
+                        self.idle_start_ms.set(now_ms);
+                    } else if now_ms.wrapping_sub(start) >= POLL_IDLE_TIMEOUT_MS {
+                        // Yield control back so the outer node loop can
+                        // poll the push-to-talk button / mute state / ping
+                        // scheduler. On the next recv attempt this field
+                        // resets to 0 above and the window starts fresh.
+                        self.idle_start_ms.set(0);
+                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WouldBlock)));
+                    }
+                    esp_idf_sys::vTaskDelay(1);
                     cx.waker().wake_by_ref();
                     Poll::Pending
                 } else {
