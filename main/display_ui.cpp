@@ -7,6 +7,7 @@
 #include <cmath>
 #include <inttypes.h>
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-enum-enum-conversion"
@@ -27,8 +28,17 @@ static lv_obj_t *pane_feedback = nullptr; // scrollable column of AsrResult/Infe
 // SVC_FEEDBACK message history cap — keep memory bounded as messages accumulate.
 #define FEEDBACK_MAX_MESSAGES 12
 
-// Touch talk button state — polled by Rust via ui_talk_pressed()
+// Touch talk button — polled by Rust via ui_talk_pressed().
+// TT21100 on the BOX-3 can report a brief finger-up blip mid-hold. To
+// avoid that looking like a release to the Rust poll loop, we bridge any
+// release with a short debounce window before reporting "not pressed".
 static volatile int touch_talk_state = 0;
+static volatile uint32_t last_release_ms = 0;
+#define TALK_RELEASE_DEBOUNCE_MS 200
+
+static inline uint32_t now_ms_mono(void) {
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
 
 // ── Status strings ─────────────────────────────────────────────────────
 static char wifi_str[24] = "WiFi: --";
@@ -74,19 +84,16 @@ static void talk_btn_event_cb(lv_event_t *e)
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_PRESSED) {
         touch_talk_state = 1;
+        last_release_ms = 0; // invalidate pending debounce
         lv_obj_set_style_bg_color(btn_talk, lv_color_make(0xFF, 0x30, 0x30), 0);
         lv_obj_set_style_border_color(btn_talk, lv_color_make(0xFF, 0x60, 0x60), 0);
         ESP_LOGI(TAG, "touch PRESSED");
-    } else if (code == LV_EVENT_RELEASED) {
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         touch_talk_state = 0;
+        last_release_ms = now_ms_mono();
         lv_obj_set_style_bg_color(btn_talk, lv_color_make(0xC0, 0x20, 0x20), 0);
         lv_obj_set_style_border_color(btn_talk, lv_color_make(0x40, 0xC0, 0x40), 0);
-        ESP_LOGI(TAG, "touch RELEASED");
-    } else if (code == LV_EVENT_PRESS_LOST) {
-        touch_talk_state = 0;
-        lv_obj_set_style_bg_color(btn_talk, lv_color_make(0xC0, 0x20, 0x20), 0);
-        lv_obj_set_style_border_color(btn_talk, lv_color_make(0x40, 0xC0, 0x40), 0);
-        ESP_LOGI(TAG, "touch PRESS_LOST");
+        ESP_LOGI(TAG, "touch %s", code == LV_EVENT_RELEASED ? "RELEASED" : "PRESS_LOST");
     }
 }
 
@@ -366,11 +373,15 @@ void ui_set_listening(int state)
 
 int ui_talk_pressed(void)
 {
-    // Authoritative: query the button's current LVGL state rather than an
-    // event-edge shadow that can miss a brief RELEASED/PRESSED blip caused
-    // by touch-controller drift.
-    if (btn_talk && lv_obj_has_state(btn_talk, LV_STATE_PRESSED)) return 1;
-    return touch_talk_state;
+    if (touch_talk_state) return 1;
+    // Bridge a brief release: if the finger reported lift <200 ms ago and
+    // no new press has invalidated the window, treat the hold as ongoing.
+    // A genuine lift still releases after the window expires.
+    if (last_release_ms) {
+        uint32_t elapsed = now_ms_mono() - last_release_ms;
+        if (elapsed < TALK_RELEASE_DEBOUNCE_MS) return 1;
+    }
+    return 0;
 }
 
 // ── Log (serial-only; on-screen log pane was removed) ──────────────────
