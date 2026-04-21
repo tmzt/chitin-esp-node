@@ -33,26 +33,41 @@ IDF_PY     := python $$IDF_PATH/tools/idf.py
 
 # --- Primary Targets ---------------------------------------------------------
 
-.PHONY: all build flash monitor clean fullclean menuconfig size \
+.PHONY: all build merge flash flash-full monitor clean fullclean menuconfig size \
         set-target erase flash-monitor test-concentrator help
 
-## Default: build the firmware image
+# Single-image artifact name (bootloader + partition table + app combined,
+# flashed at offset 0x0). Per-BOARD so different devices don't overwrite.
+FULL_IMG := $(BUILD_DIR)/chitin-esp-node-$(BOARD)-full.bin
+
+## Default: build the firmware image (incl. merged -full image)
 all: build
 
 ## Set the chip target for the current BOARD (run once after clone or fullclean)
 set-target:
 	$(IDF_EXPORT) $(IDF_PY) set-target $(TARGET)
 
-## Build the firmware image (ELF + flashable binaries)
-##   Triggers: CMake configure -> cbindgen -> cargo build -> C++ compile -> link -> bin
+## Build the firmware image (ELF + per-partition binaries + merged -full image)
+##   Triggers: CMake configure -> cbindgen -> cargo build -> C++ compile -> link -> bin -> merge
 ##   Outputs: build/chitin-esp-node.bin, build/bootloader/bootloader.bin,
-##            build/partition_table/partition-table.bin
+##            build/partition_table/partition-table.bin,
+##            build/chitin-esp-node-$(BOARD)-full.bin (single image, flash at 0x0)
 build:
 	$(IDF_EXPORT) $(IDF_PY) build
+	$(IDF_EXPORT) $(IDF_PY) merge-bin -f raw -t 0x0 -o $(FULL_IMG)
+
+## Only run the merge step (assumes `build` already ran)
+merge:
+	$(IDF_EXPORT) $(IDF_PY) merge-bin -f raw -t 0x0 -o $(FULL_IMG)
 
 ## Flash the firmware to the connected device (PORT is independent of BOARD)
 flash:
 	$(IDF_EXPORT) $(IDF_PY) -p $(PORT) -b $(BAUD) flash
+
+## Flash the merged -full image at offset 0x0 (single esptool write-flash call).
+flash-full:
+	$(IDF_EXPORT) python -m esptool --chip $(TARGET) -p $(PORT) -b $(BAUD) \
+	    --before default-reset --after hard-reset write-flash 0x0 $(FULL_IMG)
 
 ## Open the serial monitor (Ctrl-] to exit)
 monitor:
@@ -128,8 +143,10 @@ help:
 	@echo "    make BOARD=<name> set-target"
 	@echo ""
 	@echo "  Build & Flash:"
-	@echo "    make BOARD=<name> build        Build firmware image"
-	@echo "    make flash                     Flash to device (PORT=$(PORT))"
+	@echo "    make BOARD=<name> build        Build firmware image (incl. merged -full image)"
+	@echo "    make merge                     Re-run merge step only (requires prior build)"
+	@echo "    make flash                     Flash per-partition binaries (PORT=$(PORT))"
+	@echo "    make flash-full                Flash the merged -full image at 0x0"
 	@echo "    make flash-monitor             Flash + open serial monitor"
 	@echo "    make monitor                   Open serial monitor only"
 	@echo "    make erase                     Erase entire flash"
