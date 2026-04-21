@@ -15,14 +15,13 @@ static const char *TAG = "ui";
 
 // ── Widget handles ─────────────────────────────────────────────────────
 static lv_obj_t *lbl_status = nullptr;    // top: WiFi + connection
-static lv_obj_t *btn_talk = nullptr;      // touch talk button
+static lv_obj_t *btn_talk = nullptr;      // touch talk button (bottom third)
 static lv_obj_t *lbl_talk = nullptr;      // label inside button
 static lv_obj_t *bar_rms = nullptr;       // RMS level bar
 static lv_obj_t *lbl_rms = nullptr;       // RMS numeric
 static lv_obj_t *lbl_asr = nullptr;       // SVC_FEEDBACK AsrResult (transcript)
 static lv_obj_t *lbl_infer = nullptr;     // SVC_FEEDBACK InferResult (thinker reply)
-static lv_obj_t *lbl_result = nullptr;    // thinker result (large area)
-static lv_obj_t *ta_log = nullptr;        // small log at bottom
+static lv_obj_t *lbl_result = nullptr;    // thinker result (large middle area)
 
 // Touch talk button state — polled by Rust via ui_talk_pressed()
 static volatile int touch_talk_state = 0;
@@ -117,11 +116,20 @@ void ui_init(void)
     lv_obj_set_style_text_color(lbl_infer, lv_color_white(), 0);
     lv_obj_set_style_text_font(lbl_infer, &lv_font_montserrat_14, 0);
 
-    // ── Talk button (centered in empty space between RMS and log)
-    // Use a container with explicit flex layout to avoid theme conflicts
+    // ── Result area (middle band, below feedback lines, above TALK) ────
+    lbl_result = lv_label_create(scr);
+    lv_label_set_text(lbl_result, "");
+    lv_obj_align(lbl_result, LV_ALIGN_TOP_LEFT, 0, 80);
+    lv_obj_set_width(lbl_result, 312);
+    lv_obj_set_height(lbl_result, 90);
+    lv_label_set_long_mode(lbl_result, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(lbl_result, lv_color_white(), 0);
+    lv_obj_set_style_text_font(lbl_result, &lv_font_montserrat_14, 0);
+
+    // ── Talk button (bottom third, y=175..225 on 240px screen) ─────────
     btn_talk = lv_obj_create(scr);
     lv_obj_set_size(btn_talk, 200, 50);
-    lv_obj_align(btn_talk, LV_ALIGN_TOP_MID, 0, 78);
+    lv_obj_align(btn_talk, LV_ALIGN_TOP_MID, 0, 175);
     lv_obj_set_style_bg_color(btn_talk, lv_color_make(0xC0, 0x20, 0x20), 0);
     lv_obj_set_style_bg_opa(btn_talk, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(btn_talk, lv_color_make(0x40, 0xC0, 0x40), 0);
@@ -132,37 +140,12 @@ void ui_init(void)
     lv_obj_clear_flag(btn_talk, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(btn_talk, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(btn_talk, talk_btn_event_cb, LV_EVENT_ALL, nullptr);
-    ESP_LOGI(TAG, "btn_talk created, parent children: %d", lv_obj_get_child_cnt(scr));
 
     lbl_talk = lv_label_create(btn_talk);
     lv_label_set_text(lbl_talk, LV_SYMBOL_AUDIO " TALK");
     lv_obj_center(lbl_talk);
     lv_obj_set_style_text_font(lbl_talk, &lv_font_montserrat_18, 0);
     lv_obj_set_style_text_color(lbl_talk, lv_color_white(), 0);
-
-
-    // ── Result area (below button y=132, above log y=176) ─────────────
-    lbl_result = lv_label_create(scr);
-    lv_label_set_text(lbl_result, "");
-    lv_obj_align(lbl_result, LV_ALIGN_TOP_LEFT, 0, 132);
-    lv_obj_set_width(lbl_result, 312);
-    lv_obj_set_height(lbl_result, 40);
-    lv_label_set_long_mode(lbl_result, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_color(lbl_result, lv_color_white(), 0);
-    lv_obj_set_style_text_font(lbl_result, &lv_font_montserrat_14, 0);
-
-    // ── Log area (bottom 25%, 180..240) ────────────────────────────────
-    ta_log = lv_textarea_create(scr);
-    lv_obj_set_size(ta_log, 312, 56);
-    lv_obj_align(ta_log, LV_ALIGN_BOTTOM_LEFT, 0, 0);
-    lv_textarea_set_text(ta_log, "");
-    lv_obj_set_style_bg_color(ta_log, lv_color_make(0x08, 0x08, 0x10), 0);
-    lv_obj_set_style_text_color(ta_log, lv_color_make(0x70, 0x70, 0x70), 0);
-    lv_obj_set_style_text_font(ta_log, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_border_width(ta_log, 0, 0);
-    lv_obj_set_style_pad_all(ta_log, 2, 0);
-    lv_textarea_set_cursor_click_pos(ta_log, false);
-    lv_obj_clear_flag(ta_log, LV_OBJ_FLAG_CLICK_FOCUSABLE);
 
     bsp_display_unlock();
     ESP_LOGI(TAG, "Voice UI ready (320x240)");
@@ -308,23 +291,10 @@ int ui_talk_pressed(void)
     return touch_talk_state;
 }
 
-// ── Log ────────────────────────────────────────────────────────────────
+// ── Log (serial-only; on-screen log pane was removed) ──────────────────
 
 void ui_log(const char *line)
 {
-    bsp_display_lock(0);
-    lv_textarea_add_text(ta_log, line);
-    lv_textarea_add_text(ta_log, "\n");
-
-    const char *text = lv_textarea_get_text(ta_log);
-    if (text && strlen(text) > 300) {
-        const char *trim = text + strlen(text) - 250;
-        const char *nl = strchr(trim, '\n');
-        if (nl) lv_textarea_set_text(ta_log, nl + 1);
-    }
-    lv_textarea_set_cursor_pos(ta_log, LV_TEXTAREA_CURSOR_LAST);
-    bsp_display_unlock();
-
     ESP_LOGI("node", "%s", line);
 }
 
