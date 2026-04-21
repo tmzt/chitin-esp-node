@@ -5,24 +5,52 @@ use network_transport::{
 use network_transport::{SVC_ASR, audio_frame_payload};
 
 use crate::ffi::UiHandle;
-use crate::yamux_stream::YamuxStream;
+use crate::yamux_stream::{StreamError, YamuxStream};
 
-// Static JSON strings — no allocation
+// ── Static JSON — no allocation ──────────────────────────────────────────
 const PING_JSON: &str = r#"{"type":"Ping"}"#;
 #[cfg(feature = "audio")]
 const RESOLVE_ASR_JSON: &str = r#"{"type":"ResolveService","service":10}"#;
 
+// ── Scheduler constants ──────────────────────────────────────────────────
+/// Re-request ASR resolution at this cadence until the conc answers.
+#[cfg(feature = "audio")]
+const RESOLVE_RETRY_MS: u32 = 3_000;
+
+/// Button must be continuously held this long before recording starts.
+/// Deliberately high to gate out flaky touch bursts while we iterate on
+/// the button path; lower when the input layer is trusted.
+#[cfg(feature = "audio")]
+const HOLD_RECORD_TRIGGER_MS: u32 = 10_000;
+
+#[cfg(feature = "audio")]
+const MAX_REC_SAMPLES: usize = 80_000; // 5 s @ 16 kHz
+
+// ── NodeState ────────────────────────────────────────────────────────────
+
 struct NodeState {
     node_id: u8,
-    #[cfg(feature = "audio")]
-    asr_node: Option<u8>,
-    #[cfg(feature = "audio")]
-    asr_endpoint: Option<u16>,
-    #[cfg(feature = "audio")]
-    asr_resolved: bool,
     ping_seq: u32,
     ping_interval_ms: u32,
+
+    #[cfg(feature = "audio")]
+    asr: AsrTarget,
 }
+
+#[cfg(feature = "audio")]
+#[derive(Default)]
+struct AsrTarget {
+    node_id: Option<u8>,
+    endpoint: Option<u16>,
+    last_resolve_ms: u32, // 0 = never
+}
+
+#[cfg(feature = "audio")]
+impl AsrTarget {
+    fn is_resolved(&self) -> bool { self.endpoint.is_some() }
+}
+
+// ── Entry point ──────────────────────────────────────────────────────────
 
 pub fn run(host: &str, port: u16, ping_interval_ms: u32, ui: &UiHandle) -> ! {
     let mut backoff_ms: u32 = 1000;
@@ -34,17 +62,12 @@ pub fn run(host: &str, port: u16, ping_interval_ms: u32, ui: &UiHandle) -> ! {
         if let Err(e) = try_session(host, port, ping_interval_ms, ui) {
             ui.log(&format!("{}", e));
         } else {
-            backoff_ms = 1000; // reset on clean disconnect
+            backoff_ms = 1000;
         }
 
         let wait_s = backoff_ms / 1000;
         ui.set_connection_status(&format!("Retry {}s", wait_s));
-
-        unsafe {
-            let ticks = backoff_ms / (1000 / esp_idf_sys::configTICK_RATE_HZ as u32);
-            esp_idf_sys::vTaskDelay(ticks);
-        }
-
+        sleep_ms(backoff_ms);
         backoff_ms = (backoff_ms * 2).min(30_000);
     }
 }
@@ -57,7 +80,7 @@ fn try_session(host: &str, port: u16, ping_interval_ms: u32, ui: &UiHandle) -> R
     let (_session, mut stream, conn_state) = crate::yamux_session::YamuxSession::new(conn)
         .map_err(|e| format!("Yamux: {e}"))?;
 
-    // Register — static string, no allocation
+    // Register — static string, no allocation.
     let reg = r#"{"type":"Register","label":"esp-box-3","roles":0,"entries":[]}"#;
     stream.send_frame(&Frame::jsonl(
         endpoint(0, SVC_NODE),
@@ -68,18 +91,16 @@ fn try_session(host: &str, port: u16, ping_interval_ms: u32, ui: &UiHandle) -> R
 
     let mut state = NodeState {
         node_id: 0,
-        #[cfg(feature = "audio")]
-        asr_node: None,
-        #[cfg(feature = "audio")]
-        asr_endpoint: None,
-        #[cfg(feature = "audio")]
-        asr_resolved: false,
         ping_seq: 0,
         ping_interval_ms,
+        #[cfg(feature = "audio")]
+        asr: AsrTarget::default(),
     };
 
     message_loop(&mut stream, &mut state, &conn_state, ui)
 }
+
+// ── Main loop ────────────────────────────────────────────────────────────
 
 fn message_loop(
     stream: &mut YamuxStream,
@@ -88,194 +109,300 @@ fn message_loop(
     ui: &UiHandle,
 ) -> Result<(), String> {
     use crate::yamux_session::ConnState;
-    let mut last_ping_ms: u32 = 0;
 
-    // Pre-allocate audio capture buffer (reused each recording).
-    // Feature-gated: ~160 KB heap; skipped on boards without a codec.
+    let mut last_ping_ms: u32 = 0;
     #[cfg(feature = "audio")]
-    let mut voice_active = false;
-    #[cfg(feature = "audio")]
-    const MAX_SAMPLES: usize = 80000; // 5 seconds
-    #[cfg(feature = "audio")]
-    let mut i16_buf = vec![0i16; MAX_SAMPLES];
-    #[cfg(feature = "audio")]
-    let mut i16_len: usize = 0;
+    let mut talk = TalkMachine::new();
 
     loop {
-        // Check if poller detected connection death
-        if ConnState::from_u32(conn_state.load(std::sync::atomic::Ordering::SeqCst)) != ConnState::Active {
+        if ConnState::from_u32(conn_state.load(std::sync::atomic::Ordering::SeqCst))
+            != ConnState::Active
+        {
             ui.set_connection_status("Disconnected");
             return Err("connection lost".into());
         }
 
         let now = now_ms();
 
-        // Periodic ping — static JSON, no alloc
-        if state.node_id != 0 && now.wrapping_sub(last_ping_ms) >= state.ping_interval_ms {
-            state.ping_seq += 1;
-            let _ = stream.send_frame(&Frame::jsonl(
-                endpoint(state.node_id, SVC_NODE),
-                endpoint(NODE_CONC, SVC_NODE),
-                PING_JSON,
-            ));
-            last_ping_ms = now;
-        }
+        send_ping_if_due(stream, state, &mut last_ping_ms, now);
 
-        // Resolve ASR — retry if not yet resolved (audio builds only)
         #[cfg(feature = "audio")]
-        if state.node_id != 0 && !state.asr_resolved {
-            let _ = stream.send_frame(&Frame::jsonl(
-                endpoint(state.node_id, SVC_NODE),
-                endpoint(NODE_CONC, SVC_NODE),
-                RESOLVE_ASR_JSON,
-            ));
-            state.asr_resolved = true;
-        }
+        resolve_asr_if_due(stream, state, now);
 
-        // Push-to-talk capture + ASR send — only when built with "audio"
         #[cfg(feature = "audio")]
-        {
-            if crate::audio_capture::is_muted() {
-                ui.set_mic_state(crate::ffi::MicState::Muted);
-            }
-
-            let talk = crate::audio_capture::button_pressed() || ui.talk_pressed();
-            if talk && !crate::audio_capture::is_muted() {
-                ui.set_mic_state(crate::ffi::MicState::Listening);
-                ui.set_result("Listening...");
-
-                i16_len = 0;
-                let mut chunk = [0i16; 320];
-                let still_held = || crate::audio_capture::button_pressed() || ui.talk_pressed();
-                while still_held() && i16_len + 320 <= MAX_SAMPLES {
-                    if crate::audio_capture::read_raw(&mut chunk) {
-                        i16_buf[i16_len..i16_len + 320].copy_from_slice(&chunk);
-                        i16_len += 320;
-                        let rms = (chunk.iter().map(|&s| {
-                            let f = s as f32 / 32768.0;
-                            f * f
-                        }).sum::<f32>() / 320.0).sqrt();
-                        let elapsed = i16_len as f32 / 16000.0;
-                        ui.set_rms(rms, elapsed);
-                    }
-                    unsafe { esp_idf_sys::vTaskDelay(1); }
-                }
-
-                ui.set_mic_state(crate::ffi::MicState::Idle);
-                ui.set_rms(0.0, 0.0);
-
-                let duration = i16_len as f32 / 16000.0;
-                if duration > 0.3 {
-                    if let (Some(_asr_node), Some(asr_ep)) = (state.asr_node, state.asr_endpoint) {
-                        if !voice_active {
-                            voice_active = true;
-                            ui.log("Voice ready");
-                        }
-                        ui.set_result("Processing...");
-                        ui.log(&format!("{:.1}s {} samples", duration, i16_len));
-
-                        let samples: Vec<f32> = i16_buf[..i16_len]
-                            .iter()
-                            .map(|&s| s as f32 / 32768.0)
-                            .collect();
-                        ui.log(&format!("f32 conv ok ({})", samples.len()));
-
-                        let payload = audio_frame_payload(16000, &samples);
-                        let payload_len = payload.len();
-                        drop(samples);
-                        ui.log(&format!("PCMf {} bytes", payload_len));
-
-                        let from_ep = endpoint(state.node_id, SVC_ASR);
-                        let frame = Frame::raw(from_ep, asr_ep, payload);
-                        ui.log(&format!("Frame → ep {:#06x}", asr_ep));
-
-                        match stream.send_frame(&frame) {
-                            Ok(()) => ui.log("Sent ok, waiting..."),
-                            Err(e) => {
-                                ui.log(&format!("Send err: {e}"));
-                                ui.set_result("");
-                            }
-                        }
-                    } else {
-                        ui.set_result("No ASR service");
-                        ui.log("Record ok, no ASR");
-                        // Retry resolve
-                        state.asr_resolved = false;
-                    }
-                } else {
-                    ui.log("Too short");
-                    ui.set_result("");
-                }
-            }
+        match talk.tick(ui, now) {
+            TalkAction::Finished(samples) => send_audio(stream, state, ui, &samples),
+            TalkAction::None => {}
         }
 
-        // Receive — may return WouldBlock (non-blocking)
         match stream.recv_frame() {
-            Ok(frame) => {
-                dispatch_frame(&frame, state, ui);
-            }
-            Err(crate::yamux_stream::StreamError::IoError(ref e))
-                if e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::WouldBlock =>
-            {
-                continue;
-            }
-            Err(e) => {
-                return Err(format!("recv: {e}"));
-            }
+            Ok(frame) => dispatch_frame(&frame, state, ui),
+            Err(StreamError::IoError(ref e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) => {}
+            Err(e) => return Err(format!("recv: {e}")),
         }
     }
 }
+
+// ── Scheduler helpers ────────────────────────────────────────────────────
+
+fn send_ping_if_due(
+    stream: &mut YamuxStream,
+    state: &mut NodeState,
+    last_ping_ms: &mut u32,
+    now: u32,
+) {
+    if state.node_id == 0 { return; }
+    if now.wrapping_sub(*last_ping_ms) < state.ping_interval_ms { return; }
+
+    state.ping_seq += 1;
+    let _ = stream.send_frame(&Frame::jsonl(
+        endpoint(state.node_id, SVC_NODE),
+        endpoint(NODE_CONC, SVC_NODE),
+        PING_JSON,
+    ));
+    *last_ping_ms = now;
+}
+
+#[cfg(feature = "audio")]
+fn resolve_asr_if_due(stream: &mut YamuxStream, state: &mut NodeState, now: u32) {
+    if state.node_id == 0 { return; }
+    if state.asr.is_resolved() { return; }
+    if state.asr.last_resolve_ms != 0
+        && now.wrapping_sub(state.asr.last_resolve_ms) < RESOLVE_RETRY_MS
+    {
+        return;
+    }
+
+    let _ = stream.send_frame(&Frame::jsonl(
+        endpoint(state.node_id, SVC_NODE),
+        endpoint(NODE_CONC, SVC_NODE),
+        RESOLVE_ASR_JSON,
+    ));
+    state.asr.last_resolve_ms = now;
+}
+
+// ── Audio / push-to-talk state machine ───────────────────────────────────
+
+#[cfg(feature = "audio")]
+enum TalkAction {
+    None,
+    Finished(Vec<i16>),
+}
+
+#[cfg(feature = "audio")]
+struct TalkMachine {
+    press_start_ms: Option<u32>,
+    recording: bool,
+    buf: Vec<i16>,
+    last_muted: bool,
+}
+
+#[cfg(feature = "audio")]
+impl TalkMachine {
+    fn new() -> Self {
+        Self {
+            press_start_ms: None,
+            recording: false,
+            buf: Vec::with_capacity(MAX_REC_SAMPLES),
+            last_muted: false,
+        }
+    }
+
+    fn tick(&mut self, ui: &UiHandle, now: u32) -> TalkAction {
+        let muted = crate::audio_capture::is_muted();
+        if muted != self.last_muted {
+            ui.set_mic_state(if muted {
+                crate::ffi::MicState::Muted
+            } else {
+                crate::ffi::MicState::Idle
+            });
+            self.last_muted = muted;
+        }
+        if muted {
+            // Mute overrides anything else; release any in-progress state.
+            if self.press_start_ms.is_some() || self.recording {
+                self.reset(ui);
+            }
+            return TalkAction::None;
+        }
+
+        let pressed = crate::audio_capture::button_pressed() || ui.talk_pressed();
+
+        match self.press_start_ms {
+            None if pressed => {
+                // Rising edge — start counting the hold.
+                self.press_start_ms = Some(now);
+                TalkAction::None
+            }
+            Some(start) if pressed && !self.recording => {
+                // Still holding, not yet recording — check trigger threshold.
+                let held = now.wrapping_sub(start);
+                if held >= HOLD_RECORD_TRIGGER_MS {
+                    self.start_recording(ui);
+                }
+                TalkAction::None
+            }
+            Some(_) if pressed && self.recording => {
+                // Recording — capture a chunk and update RMS.
+                self.capture_chunk(ui);
+                TalkAction::None
+            }
+            Some(_) if !pressed && self.recording => {
+                // Released while recording — finalize.
+                let samples = std::mem::take(&mut self.buf);
+                self.reset(ui);
+                TalkAction::Finished(samples)
+            }
+            Some(_) if !pressed && !self.recording => {
+                // Released before hitting threshold — nothing to send.
+                self.reset(ui);
+                TalkAction::None
+            }
+            _ => TalkAction::None,
+        }
+    }
+
+    fn start_recording(&mut self, ui: &UiHandle) {
+        self.recording = true;
+        self.buf.clear();
+        ui.set_mic_state(crate::ffi::MicState::Listening);
+        ui.log(&format!("hold {}s → recording", HOLD_RECORD_TRIGGER_MS / 1000));
+    }
+
+    fn capture_chunk(&mut self, ui: &UiHandle) {
+        if self.buf.len() + 320 > MAX_REC_SAMPLES {
+            return; // ring-buffer full — just stop appending until release
+        }
+        let mut chunk = [0i16; 320];
+        if !crate::audio_capture::read_raw(&mut chunk) {
+            return;
+        }
+        self.buf.extend_from_slice(&chunk);
+        let sum_sq: f32 = chunk.iter().map(|&s| {
+            let f = s as f32 / 32768.0;
+            f * f
+        }).sum();
+        let rms = (sum_sq / 320.0).sqrt();
+        let elapsed = self.buf.len() as f32 / 16_000.0;
+        ui.set_rms(rms, elapsed);
+    }
+
+    fn reset(&mut self, ui: &UiHandle) {
+        self.press_start_ms = None;
+        self.recording = false;
+        self.buf.clear();
+        ui.set_mic_state(if self.last_muted {
+            crate::ffi::MicState::Muted
+        } else {
+            crate::ffi::MicState::Idle
+        });
+        ui.set_rms(0.0, 0.0);
+    }
+}
+
+#[cfg(feature = "audio")]
+fn send_audio(
+    stream: &mut YamuxStream,
+    state: &mut NodeState,
+    ui: &UiHandle,
+    samples_i16: &[i16],
+) {
+    let duration = samples_i16.len() as f32 / 16_000.0;
+    if duration < 0.3 {
+        ui.log("Too short");
+        return;
+    }
+
+    let (asr_node, asr_ep) = match (state.asr.node_id, state.asr.endpoint) {
+        (Some(n), Some(ep)) => (n, ep),
+        _ => {
+            ui.log("Record ok, no ASR");
+            // Force a re-resolve on the next loop tick.
+            state.asr.last_resolve_ms = 0;
+            return;
+        }
+    };
+    let _ = asr_node; // already included in asr_ep
+
+    ui.log(&format!("{:.1}s {} samples", duration, samples_i16.len()));
+
+    let samples_f32: Vec<f32> = samples_i16
+        .iter()
+        .map(|&s| s as f32 / 32768.0)
+        .collect();
+    let payload = audio_frame_payload(16_000, &samples_f32);
+    let payload_len = payload.len();
+    drop(samples_f32);
+    ui.log(&format!("PCMf {} bytes → {:#06x}", payload_len, asr_ep));
+
+    let from_ep = endpoint(state.node_id, SVC_ASR);
+    let frame = Frame::raw(from_ep, asr_ep, payload);
+    match stream.send_frame(&frame) {
+        Ok(()) => ui.log("Sent, waiting..."),
+        Err(e) => ui.log(&format!("Send err: {e}")),
+    }
+}
+
+// ── Inbound dispatch ─────────────────────────────────────────────────────
 
 fn dispatch_frame(frame: &Frame, state: &mut NodeState, ui: &UiHandle) {
-    if frame.format() == 0 {
-        let payload = std::str::from_utf8(&frame.payload).unwrap_or("");
-        match serde_json::from_str::<NodeMsg>(payload) {
-            Ok(NodeMsg::NodeAssigned { node_id }) => {
-                state.node_id = node_id;
-                ui.log(&format!("Node #{}", node_id));
-            }
-            #[cfg(feature = "audio")]
-            Ok(NodeMsg::ServiceResolved { service: _, node_id, endpoint }) => {
-                state.asr_node = Some(node_id);
-                state.asr_endpoint = Some(endpoint);
-                ui.log(&format!("ASR → node {}", node_id));
-                ui.set_connection_status("Connected | ASR");
-            }
-            #[cfg(feature = "audio")]
-            Ok(NodeMsg::ServiceNotFound { .. }) => {
-                ui.log("No ASR service");
-                state.asr_resolved = false; // retry later
-            }
-            Ok(NodeMsg::Pong) | Ok(NodeMsg::NodeList { .. }) => {}
-            Ok(_) => {}
-            Err(_) => {
-                // Try as ASR / SVC_FEEDBACK response
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) {
-                    match json["type"].as_str() {
-                        Some("Result") => {
-                            // Legacy asr_engine standalone — keep for back-compat
-                            ui.set_result(json["text"].as_str().unwrap_or(""));
-                        }
-                        Some("AsrResult") => {
-                            // SVC_FEEDBACK partial: transcript of what was heard
-                            ui.set_asr_text(json["text"].as_str().unwrap_or(""));
-                        }
-                        Some("InferResult") => {
-                            // SVC_ASR reply after fast-thinker routing
-                            ui.set_infer_text(json["text"].as_str().unwrap_or(""));
-                        }
-                        Some("Error") => {
-                            ui.log(&format!("err: {}", json["text"].as_str().unwrap_or("?")));
-                        }
-                        _ => {}
-                    }
-                }
-            }
+    if frame.format() != 0 {
+        return; // only JSONL control / feedback frames land here today
+    }
+    let payload = std::str::from_utf8(&frame.payload).unwrap_or("");
+
+    if let Ok(msg) = serde_json::from_str::<NodeMsg>(payload) {
+        dispatch_node_msg(msg, state, ui);
+        return;
+    }
+
+    // Not a NodeMsg — fall through to ASR / SVC_FEEDBACK JSON shapes.
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) {
+        match json["type"].as_str() {
+            Some("Result") => ui.set_result(json["text"].as_str().unwrap_or("")),
+            Some("AsrResult") => ui.set_asr_text(json["text"].as_str().unwrap_or("")),
+            Some("InferResult") => ui.set_infer_text(json["text"].as_str().unwrap_or("")),
+            Some("Error") => ui.log(&format!("err: {}", json["text"].as_str().unwrap_or("?"))),
+            _ => {}
         }
     }
 }
+
+fn dispatch_node_msg(msg: NodeMsg, state: &mut NodeState, ui: &UiHandle) {
+    match msg {
+        NodeMsg::NodeAssigned { node_id } => {
+            state.node_id = node_id;
+            ui.log(&format!("Node #{}", node_id));
+        }
+        #[cfg(feature = "audio")]
+        NodeMsg::ServiceResolved { service: _, node_id, endpoint } => {
+            state.asr.node_id = Some(node_id);
+            state.asr.endpoint = Some(endpoint);
+            ui.log(&format!("ASR → node {}", node_id));
+            ui.set_connection_status("Connected | ASR");
+        }
+        #[cfg(feature = "audio")]
+        NodeMsg::ServiceNotFound { .. } => {
+            ui.log("No ASR service");
+            state.asr.last_resolve_ms = 0; // retry sooner
+        }
+        _ => {}
+    }
+}
+
+// ── Utilities ────────────────────────────────────────────────────────────
 
 fn now_ms() -> u32 {
     unsafe { (esp_idf_sys::esp_timer_get_time() / 1000) as u32 }
+}
+
+fn sleep_ms(ms: u32) {
+    unsafe {
+        let ticks = ms / (1000 / esp_idf_sys::configTICK_RATE_HZ as u32);
+        esp_idf_sys::vTaskDelay(ticks);
+    }
 }
