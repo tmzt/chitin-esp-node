@@ -7,15 +7,29 @@ idf_component_register(
     INCLUDE_DIRS "include"
 )
 
-set(RUST_TARGET "xtensa-esp32s3-espidf")
+# Derive Rust cross-compile target from the IDF chip target.
+if(CONFIG_IDF_TARGET_ESP32S3)
+    set(RUST_TARGET "xtensa-esp32s3-espidf")
+elseif(CONFIG_IDF_TARGET_ESP32)
+    set(RUST_TARGET "xtensa-esp32-espidf")
+else()
+    message(FATAL_ERROR "chitin_core: no Rust target mapping for CONFIG_IDF_TARGET=${CONFIG_IDF_TARGET}")
+endif()
 set(RUST_BUILD_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(RUST_LIB_DIR "${RUST_BUILD_DIR}/target/${RUST_TARGET}/release")
 set(RUST_LIB "${RUST_LIB_DIR}/libchitin_core.a")
 
-# Build the Rust static library (unset IDF env to avoid embuild conflicts)
+# Build the Rust static library. Unset every ESP-IDF v6.0 env var that
+# idf.sh activated in this shell — esp-idf-sys uses its own vendored v5.4
+# in .embuild, and any leaked v6.0 var (notably IDF_PYTHON_ENV_PATH) makes
+# the v5.4 python dep check inspect the wrong venv and fail.
 add_custom_command(
     OUTPUT ${RUST_LIB}
-    COMMAND ${CMAKE_COMMAND} -E env --unset=IDF_PATH --unset=ESP_IDF_VERSION --unset=VIRTUAL_ENV
+    COMMAND ${CMAKE_COMMAND} -E env
+            --unset=IDF_PATH --unset=ESP_IDF_VERSION --unset=VIRTUAL_ENV
+            --unset=IDF_PYTHON_ENV_PATH --unset=IDF_TOOLS_PATH
+            --unset=IDF_COMPONENT_LOCAL_STORAGE_URL --unset=ESP_ROM_ELF_DIR
+            --unset=OPENOCD_SCRIPTS
             cargo +esp build --release --target ${RUST_TARGET} -Zbuild-std=std,panic_abort
     WORKING_DIRECTORY ${RUST_BUILD_DIR}
     COMMENT "Building chitin_core Rust library"
