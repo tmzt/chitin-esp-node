@@ -233,14 +233,23 @@ fn dispatch_frame(frame: &Frame, state: &mut NodeState, ui: &UiHandle) {
             Ok(NodeMsg::Pong) | Ok(NodeMsg::NodeList { .. }) => {}
             Ok(_) => {}
             Err(_) => {
-                // Try as ASR response
+                // Try as ASR / SVC_FEEDBACK response
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) {
                     match json["type"].as_str() {
                         Some("Result") => {
+                            // Legacy asr_engine standalone — keep for back-compat
                             ui.set_result(json["text"].as_str().unwrap_or(""));
                         }
+                        Some("AsrResult") => {
+                            // SVC_FEEDBACK partial: transcript of what was heard
+                            ui.set_asr_text(json["text"].as_str().unwrap_or(""));
+                        }
+                        Some("InferResult") => {
+                            // SVC_ASR reply after fast-thinker routing
+                            ui.set_infer_text(json["text"].as_str().unwrap_or(""));
+                        }
                         Some("Error") => {
-                            ui.log(&format!("ASR: {}", json["text"].as_str().unwrap_or("?")));
+                            ui.log(&format!("err: {}", json["text"].as_str().unwrap_or("?")));
                         }
                         _ => {}
                     }

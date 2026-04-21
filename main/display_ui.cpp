@@ -19,6 +19,8 @@ static lv_obj_t *btn_talk = nullptr;      // touch talk button
 static lv_obj_t *lbl_talk = nullptr;      // label inside button
 static lv_obj_t *bar_rms = nullptr;       // RMS level bar
 static lv_obj_t *lbl_rms = nullptr;       // RMS numeric
+static lv_obj_t *lbl_asr = nullptr;       // SVC_FEEDBACK AsrResult (transcript)
+static lv_obj_t *lbl_infer = nullptr;     // SVC_FEEDBACK InferResult (thinker reply)
 static lv_obj_t *lbl_result = nullptr;    // thinker result (large area)
 static lv_obj_t *ta_log = nullptr;        // small log at bottom
 
@@ -97,6 +99,23 @@ void ui_init(void)
     lv_obj_align(lbl_rms, LV_ALIGN_TOP_LEFT, 210, 18);
     lv_obj_set_style_text_color(lbl_rms, lv_color_make(0x60, 0x80, 0x60), 0);
     lv_obj_set_style_text_font(lbl_rms, &lv_font_montserrat_14, 0);
+
+    // ── Feedback lines (AsrResult + InferResult, below status/RMS row) ─────
+    lbl_asr = lv_label_create(scr);
+    lv_label_set_text(lbl_asr, "");
+    lv_obj_align(lbl_asr, LV_ALIGN_TOP_LEFT, 0, 36);
+    lv_obj_set_width(lbl_asr, 312);
+    lv_label_set_long_mode(lbl_asr, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_color(lbl_asr, lv_color_make(0x60, 0xD0, 0xE0), 0);
+    lv_obj_set_style_text_font(lbl_asr, &lv_font_montserrat_14, 0);
+
+    lbl_infer = lv_label_create(scr);
+    lv_label_set_text(lbl_infer, "");
+    lv_obj_align(lbl_infer, LV_ALIGN_TOP_LEFT, 0, 56);
+    lv_obj_set_width(lbl_infer, 312);
+    lv_label_set_long_mode(lbl_infer, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_color(lbl_infer, lv_color_white(), 0);
+    lv_obj_set_style_text_font(lbl_infer, &lv_font_montserrat_14, 0);
 
     // ── Talk button (centered in empty space between RMS and log)
     // Use a container with explicit flex layout to avoid theme conflicts
@@ -181,6 +200,57 @@ void ui_set_result(const char *text)
 {
     bsp_display_lock(0);
     lv_label_set_text(lbl_result, text);
+    bsp_display_unlock();
+}
+
+// Truncate at a UTF-8 char boundary, not mid-multibyte.
+static void truncate_utf8(char *dst, size_t dst_cap, const char *src, size_t max_chars)
+{
+    size_t written = 0;
+    size_t chars = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p; ) {
+        size_t step = 1;
+        if ((*p & 0xE0) == 0xC0) step = 2;
+        else if ((*p & 0xF0) == 0xE0) step = 3;
+        else if ((*p & 0xF8) == 0xF0) step = 4;
+        if (chars >= max_chars) break;
+        if (written + step + 4 >= dst_cap) break; // leave room for "..." + NUL
+        for (size_t i = 0; i < step && p[i]; i++) dst[written++] = (char)p[i];
+        p += step;
+        chars++;
+    }
+    // Add ellipsis if we truncated
+    const unsigned char *tail = (const unsigned char *)src;
+    size_t tail_chars = 0;
+    while (*tail) {
+        size_t step = 1;
+        if ((*tail & 0xE0) == 0xC0) step = 2;
+        else if ((*tail & 0xF0) == 0xE0) step = 3;
+        else if ((*tail & 0xF8) == 0xF0) step = 4;
+        tail += step;
+        tail_chars++;
+    }
+    if (tail_chars > chars && written + 3 < dst_cap) {
+        dst[written++] = '.'; dst[written++] = '.'; dst[written++] = '.';
+    }
+    dst[written] = 0;
+}
+
+void ui_set_asr_text(const char *text)
+{
+    char buf[256];
+    truncate_utf8(buf, sizeof(buf), text ? text : "", 60);
+    bsp_display_lock(0);
+    lv_label_set_text(lbl_asr, buf);
+    bsp_display_unlock();
+}
+
+void ui_set_infer_text(const char *text)
+{
+    char buf[256];
+    truncate_utf8(buf, sizeof(buf), text ? text : "", 60);
+    bsp_display_lock(0);
+    lv_label_set_text(lbl_infer, buf);
     bsp_display_unlock();
 }
 
