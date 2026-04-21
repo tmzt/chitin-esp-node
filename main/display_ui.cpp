@@ -19,8 +19,10 @@ static lv_obj_t *btn_talk = nullptr;      // touch talk button (bottom third)
 static lv_obj_t *lbl_talk = nullptr;      // label inside button
 static lv_obj_t *bar_rms = nullptr;       // RMS level bar
 static lv_obj_t *lbl_rms = nullptr;       // RMS numeric
-static lv_obj_t *lbl_asr = nullptr;       // SVC_FEEDBACK AsrResult (transcript, wraps)
-static lv_obj_t *lbl_infer = nullptr;     // SVC_FEEDBACK InferResult (thinker reply, wraps)
+static lv_obj_t *pane_feedback = nullptr; // scrollable column of AsrResult/InferResult messages
+
+// SVC_FEEDBACK message history cap — keep memory bounded as messages accumulate.
+#define FEEDBACK_MAX_MESSAGES 12
 
 // Touch talk button state — polled by Rust via ui_talk_pressed()
 static volatile int touch_talk_state = 0;
@@ -98,26 +100,22 @@ void ui_init(void)
     lv_obj_set_style_text_color(lbl_rms, lv_color_make(0x60, 0x80, 0x60), 0);
     lv_obj_set_style_text_font(lbl_rms, &lv_font_montserrat_14, 0);
 
-    // ── Feedback area: full open band between RMS row and TALK button ─
-    // y=36..170 is free (134 px). AsrResult (transcript) takes the top
-    // slice; InferResult (thinker reply) takes the rest. Both word-wrap.
-    lbl_asr = lv_label_create(scr);
-    lv_label_set_text(lbl_asr, "");
-    lv_obj_align(lbl_asr, LV_ALIGN_TOP_LEFT, 0, 36);
-    lv_obj_set_width(lbl_asr, 312);
-    lv_obj_set_height(lbl_asr, 44);  // ~2-3 lines of montserrat_14
-    lv_label_set_long_mode(lbl_asr, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_color(lbl_asr, lv_color_make(0x60, 0xD0, 0xE0), 0);
-    lv_obj_set_style_text_font(lbl_asr, &lv_font_montserrat_14, 0);
-
-    lbl_infer = lv_label_create(scr);
-    lv_label_set_text(lbl_infer, "");
-    lv_obj_align(lbl_infer, LV_ALIGN_TOP_LEFT, 0, 84);
-    lv_obj_set_width(lbl_infer, 312);
-    lv_obj_set_height(lbl_infer, 86);  // ~5 lines of montserrat_14
-    lv_label_set_long_mode(lbl_infer, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_color(lbl_infer, lv_color_white(), 0);
-    lv_obj_set_style_text_font(lbl_infer, &lv_font_montserrat_14, 0);
+    // ── Feedback pane: scrollable column of AsrResult / InferResult ───
+    // Fills the open band between RMS row and TALK button (y=36..170, 134 px).
+    // Each incoming SVC_FEEDBACK message appends a new child label with
+    // per-kind color + optional indent; newest is auto-scrolled into view.
+    pane_feedback = lv_obj_create(scr);
+    lv_obj_set_size(pane_feedback, 312, 134);
+    lv_obj_align(pane_feedback, LV_ALIGN_TOP_LEFT, 0, 36);
+    lv_obj_set_style_bg_opa(pane_feedback, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(pane_feedback, 0, 0);
+    lv_obj_set_style_pad_all(pane_feedback, 2, 0);
+    lv_obj_set_style_pad_row(pane_feedback, 6, 0); // vertical gap between messages
+    lv_obj_set_layout(pane_feedback, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(pane_feedback, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(pane_feedback, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_scroll_dir(pane_feedback, LV_DIR_VER);
+    lv_obj_clear_flag(pane_feedback, LV_OBJ_FLAG_SCROLL_ELASTIC);
 
     // ── Talk button (bottom third, y=175..225 on 240px screen) ─────────
     btn_talk = lv_obj_create(scr);
@@ -216,17 +214,56 @@ static void truncate_utf8(char *dst, size_t dst_cap, const char *src, size_t max
     dst[written] = 0;
 }
 
-// Safety cap to keep runaway remote text out of LVGL. The labels have
-// fixed heights and word-wrap; anything past the visible ~5 lines is
-// clipped by LVGL anyway, but the cap bounds heap for the buf copy.
+// Safety cap for a single feedback message (the pane is scrollable, but
+// any one message could still be absurdly long on the wire).
 #define UI_FEEDBACK_MAX_CHARS 512
+
+// Message kind for append_feedback — controls color + indent.
+typedef enum {
+    FEEDBACK_USER,      // AsrResult: what was heard.  Cyan, no indent.
+    FEEDBACK_ASSISTANT, // InferResult: thinker reply. White, 4 px indent.
+} feedback_kind_t;
+
+// Append a message to pane_feedback. Caller holds bsp_display_lock.
+// Trims oldest children if we exceed FEEDBACK_MAX_MESSAGES.
+static void append_feedback(feedback_kind_t kind, const char *text)
+{
+    if (!pane_feedback) return;
+
+    // Evict oldest until we have room for one more.
+    while (lv_obj_get_child_cnt(pane_feedback) >= FEEDBACK_MAX_MESSAGES) {
+        lv_obj_t *oldest = lv_obj_get_child(pane_feedback, 0);
+        if (!oldest) break;
+        lv_obj_del(oldest);
+    }
+
+    lv_obj_t *msg = lv_label_create(pane_feedback);
+    lv_label_set_text(msg, text ? text : "");
+    lv_label_set_long_mode(msg, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(msg, &lv_font_montserrat_14, 0);
+    // Width = pane inner width minus pane padding (2 each side) and any indent.
+    int indent = (kind == FEEDBACK_ASSISTANT) ? 4 : 0;
+    lv_obj_set_width(msg, 312 - 4 - indent);
+    if (indent > 0) {
+        lv_obj_set_style_pad_left(msg, indent, 0);
+    }
+
+    if (kind == FEEDBACK_USER) {
+        lv_obj_set_style_text_color(msg, lv_color_make(0x60, 0xD0, 0xE0), 0);  // cyan
+    } else {
+        lv_obj_set_style_text_color(msg, lv_color_white(), 0);
+    }
+
+    // Scroll newest into view.
+    lv_obj_scroll_to_view(msg, LV_ANIM_OFF);
+}
 
 void ui_set_asr_text(const char *text)
 {
     char buf[UI_FEEDBACK_MAX_CHARS * 4 + 4];
     truncate_utf8(buf, sizeof(buf), text ? text : "", UI_FEEDBACK_MAX_CHARS);
     bsp_display_lock(0);
-    lv_label_set_text(lbl_asr, buf);
+    append_feedback(FEEDBACK_USER, buf);
     bsp_display_unlock();
 }
 
@@ -235,7 +272,7 @@ void ui_set_infer_text(const char *text)
     char buf[UI_FEEDBACK_MAX_CHARS * 4 + 4];
     truncate_utf8(buf, sizeof(buf), text ? text : "", UI_FEEDBACK_MAX_CHARS);
     bsp_display_lock(0);
-    lv_label_set_text(lbl_infer, buf);
+    append_feedback(FEEDBACK_ASSISTANT, buf);
     bsp_display_unlock();
 }
 
