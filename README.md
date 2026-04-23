@@ -152,7 +152,14 @@ chitin-esp-node/
 
 ### `main/node_config.h`
 
-Compile-time configuration for the node:
+The configuration is managed via `main/node_config.h`. This file is not tracked by git to prevent accidental disclosure of credentials.
+
+1. **Copy the sample configuration:**
+   ```bash
+   cp main/node_config.sample.h main/node_config.h
+   ```
+
+2. **Edit `main/node_config.h`** with your WiFi credentials and concentrator details:
 
 | Setting | Description | Default |
 |---------|-------------|---------|

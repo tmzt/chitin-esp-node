@@ -2,11 +2,11 @@
 
 // WiFi credentials (override via sdkconfig / menuconfig)
 #ifndef WIFI_SSID
-#define WIFI_SSID "BetterFNWork"
+#define WIFI_SSID ""
 #endif
 
 #ifndef WIFI_PASSWORD
-#define WIFI_PASSWORD "fuckthisshit"
+#define WIFI_PASSWORD ""
 #endif
 
 // DNS server
@@ -20,7 +20,7 @@
 #endif
 
 #ifndef CONCENTRATOR_PORT
-#define CONCENTRATOR_PORT 51820
+#define CONCENTRATOR_PORT 51920
 #endif
 
 // Ping interval in milliseconds
