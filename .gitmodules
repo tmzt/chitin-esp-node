@@ -1,0 +1,3 @@
+[submodule "deps/chitin_public"]
+	path = deps/chitin_public
+	url = https://github.com/tmzt/chitin-public.git

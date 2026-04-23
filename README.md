@@ -148,7 +148,19 @@ chitin-esp-node/
 
 ---
 
-## Configuration
+## Getting Started
+
+1. **Clone the repository with submodules:**
+   ```bash
+   git clone --recursive https://github.com/tmzt/chitin-esp-node.git
+   cd chitin-esp-node
+   ```
+   *Or, if you already cloned it:*
+   ```bash
+   git submodule update --init --recursive
+   ```
+
+2. **Configuration:**
 
 ### `main/node_config.h`
 

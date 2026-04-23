@@ -15,7 +15,7 @@ default = ["audio"]
 audio = []
 
 [dependencies]
-network_transport = { path = "/Users/tmeade/src/memory-core-demo/network_transport" }
+network_transport = { path = "../../deps/chitin_public/network_transport" }
 yamux = "0.13"
 log = "0.4"
 serde_json = "1"
